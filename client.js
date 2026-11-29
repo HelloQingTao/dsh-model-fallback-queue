@@ -175,6 +175,27 @@ window.__ModuleLoader__.load({
         pickerAddN: '添加 {n} 个到队列',
         pickerTierHeader: '厂商：{name}',
         pickerNoneSelected: '请先勾选至少一个模型',
+        // ---- 推理档位（reasoning effort）----
+        // 「默认」= 不指定，切换到这条路由时让目标模型走它自己声明的默认档。
+        // 不写死任何档位名（'high'/'max' 都是厂商声明出来的），文案一律中性。
+        effortLabel: '档位',
+        effortDefault: '默认',
+        effortDefaultTitle: '不指定档位：切到这条模型时用它自己的默认档',
+        effortLoading: '查档位…',
+        effortFailed: '档位查询失败',
+        effortFailedTitle: '没能从适配器读到这条模型的档位；保存的是「默认」（不指定）',
+        effortNone: '无档位',
+        effortNoneTitle: '这条模型没有声明推理档位，发不出档位参数',
+        effortStale: '已不在列表',
+        effortStaleTitle: '存着的档位已不在该模型当前的档位列表里；派发时会自动回退成它的默认档',
+        // 会话面板：没显式配置、但模型自带默认档时的写法（虚线边框，区别于用户手选的实心）。
+        // 前面加「默认·」是为了让用户一眼分清"这是我选的"还是"模型自己会用的"。
+        effortAuto: '默认·{id}',
+        effortAutoTitle: '未指定档位：切到这条模型时用它自己的默认档 {id}',
+        effortHint: '档位只作用于这一条路由：切换到这里时按所选档位发请求，「默认」= 不指定、用模型自己的默认档。',
+        effortColumn: '档位',
+        effortPickTitle: '选择这条路由的推理档位',
+        effortPanelTitle: '推理档位：{name}',
         probeSection: '周期健康探测',
         probeAdvanced: '高级：周期健康探测',
         pingInterval: '间隔（毫秒，0=关闭；60000=每分钟）',
@@ -355,6 +376,27 @@ window.__ModuleLoader__.load({
         pickerAddN: 'Add {n} to queue',
         pickerTierHeader: 'Vendor: {name}',
         pickerNoneSelected: 'Check at least one model first',
+        // ---- reasoning effort ----
+        // "Default" means "unspecified": the target model uses its own declared default.
+        // Never hardcode effort names — 'high'/'max' are whatever the vendor declares.
+        effortLabel: 'Effort',
+        effortDefault: 'Default',
+        effortDefaultTitle: 'Unspecified: this route uses the model\'s own default effort',
+        effortLoading: 'Loading…',
+        effortFailed: 'Effort lookup failed',
+        effortFailedTitle: 'Could not read this model\'s efforts from the adapter; "Default" (unspecified) is stored',
+        effortNone: 'No efforts',
+        effortNoneTitle: 'This model declares no reasoning efforts, so no effort can be sent',
+        effortStale: 'not listed',
+        effortStaleTitle: 'The stored effort is no longer offered by this model; dispatch falls back to its default effort',
+        // Shown when nothing is configured but the model declares its own default effort
+        // (dashed border distinguishes it from a user-picked value).
+        effortAuto: 'default · {id}',
+        effortAutoTitle: 'Unspecified: this route uses the model\'s own default effort {id}',
+        effortHint: 'Effort applies per route: switching to this route sends the selected effort. "Default" = unspecified, use the model\'s own default.',
+        effortColumn: 'Effort',
+        effortPickTitle: 'Choose the reasoning effort for this route',
+        effortPanelTitle: 'Reasoning effort: {name}',
         probeSection: 'Periodic health probe',
         probeAdvanced: 'Advanced: periodic health probe',
         pingInterval: 'Interval (ms, 0 = off; 60000 = every minute)',
@@ -494,12 +536,15 @@ window.__ModuleLoader__.load({
 
     // ---------- 模型选择器（数据来自 remote.session.modelCatalog，同内置模型选择器） ----------
 
-    function ModelPicker({ onClose, onConfirm, existing = [] }) {
+    function ModelPicker({ onClose, onConfirm, existing = [], host }) {
       const [groups, setGroups] = React.useState(null);
       const [err, setErr] = React.useState(null);
       const [openProvider, setOpenProvider] = React.useState(null);
       // F1 勾选集合：key = `${group.id}/${model.id}` → true/false（批量提交）
       const [checked, setChecked] = React.useState({});
+      // 档位选择：key = `${group.id}/${model.id}` → effort id（'' / 缺省 = 默认/未指定）。
+      // 与 checked 分开存：取消勾选再勾回来时，用户选的档位还在。
+      const [efforts, setEfforts] = React.useState({});
       const [submitErr, setSubmitErr] = React.useState(null);
       const rootRef = React.useRef(null);
 
@@ -543,13 +588,34 @@ window.__ModuleLoader__.load({
         });
       };
 
-      // 提交勾选集合：按「先厂商、后组内序」展开成 entries 交给父级追加进队列
+      // 设置某行的档位（'' = 默认/不指定）
+      const setEffort = (gid, mid, value) => {
+        setEfforts((prev) => {
+          const key = `${gid}/${mid}`;
+          const next = { ...prev };
+          if (!value) delete next[key];
+          else next[key] = value;
+          return next;
+        });
+      };
+
+      // 提交勾选集合：按「先厂商、后组内序」展开成 entries 交给父级追加进队列。
+      // 档位只在真正选过时带上：'' / 缺省一律不写字段 = 「默认」＝不指定，
+      // 这样没碰过档位的用户行为与改动前完全一致。
       const confirm = () => {
         const selected = [];
         for (const g of groups || []) {
           for (const m of g.models || []) {
             if (!m) continue;
-            if (checked[`${g.id}/${m.id}`]) selected.push({ provider: g.id, model: m.id, tier: g.id });
+            const key = `${g.id}/${m.id}`;
+            if (!checked[key]) continue;
+            const effort = efforts[key];
+            selected.push({
+              provider: g.id,
+              model: m.id,
+              tier: g.id,
+              ...(typeof effort === 'string' && effort ? { reasoningEffort: effort } : {}),
+            });
           }
         }
         if (selected.length === 0) {
@@ -633,31 +699,54 @@ window.__ModuleLoader__.load({
                                 const key = `${g.id}/${m.id}`;
                                 const inQueue = existing.includes(key);
                                 const isChecked = !inQueue && checked[key] === true;
+                                // 行根节点必须是 div 而不是 label：label 会把内部整块点击
+                                // 都转成"切换复选框"，点档位下拉会顺手把勾选取消。勾选交给
+                                // 内层的 label（checkbox + 名字），档位下拉留在 label 外面。
                                 return h(
-                                  'label',
+                                  'div',
                                   {
                                     key: m.id,
                                     style: {
-                                      // 已入队的行整行禁用（防重复），勾选态置灰不可取消
-                                      display: 'flex', alignItems: 'center', gap: 8,
                                       // boxSizing:'border-box' 很关键：宽度 100% + 左右 padding，
                                       // 不加它每行会比容器宽出 ~28px → 列表里横向溢出 → 漏出横向滚动条。
+                                      display: 'flex', alignItems: 'center', gap: 6,
                                       boxSizing: 'border-box',
-                                      width: '100%', textAlign: 'left', padding: '7px 14px 7px 14px',
-                                      cursor: inQueue ? 'not-allowed' : 'pointer', fontSize: 13, borderRadius: 6,
+                                      width: '100%', padding: '7px 14px 7px 14px',
+                                      fontSize: 13, borderRadius: 6,
                                       opacity: inQueue ? 0.45 : 1,
                                     },
                                     onMouseEnter: (e) => { if (!inQueue) e.currentTarget.style.background = 'var(--dsw-alias-brand-primary, #4f7cf7)' + '14'; },
                                     onMouseLeave: (e) => { e.currentTarget.style.background = 'transparent'; },
                                   },
-                                  h('input', {
-                                    type: 'checkbox',
-                                    checked: isChecked,
-                                    disabled: inQueue,
-                                    onChange: () => { if (!inQueue) toggle(g.id, m.id); },
-                                    style: { flex: 'none' },
-                                  }),
-                                  h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (m.name || m.id) + (inQueue ? t('added') : '')),
+                                  h(
+                                    'label',
+                                    {
+                                      style: {
+                                        flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8,
+                                        cursor: inQueue ? 'not-allowed' : 'pointer',
+                                      },
+                                    },
+                                    h('input', {
+                                      type: 'checkbox',
+                                      checked: isChecked,
+                                      disabled: inQueue,
+                                      onChange: () => { if (!inQueue) toggle(g.id, m.id); },
+                                      style: { flex: 'none' },
+                                    }),
+                                    h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (m.name || m.id) + (inQueue ? t('added') : '')),
+                                  ),
+                                  // 档位下拉只在勾选后出现：一打开对话框就去查几十个模型的档位
+                                  // 会把模型目录打成串行请求（每个都可能触发远端目录拉取）。
+                                  !inQueue && isChecked
+                                    ? h(EffortSelect, {
+                                        host,
+                                        provider: g.id,
+                                        model: m.id,
+                                        value: efforts[key] || '',
+                                        onChange: (v) => setEffort(g.id, m.id, v),
+                                        compact: true,
+                                      })
+                                    : null,
                                 );
                               }),
                             )
@@ -855,6 +944,241 @@ window.__ModuleLoader__.load({
           cursor: 'pointer',
         },
       }, label);
+    }
+
+    // ---------- 推理档位（reasoning effort）----------
+    //
+    // 三处共用同一套数据与控件：
+    //   1. 「添加模型」对话框：勾选某模型后，该行右侧出现档位下拉（选完随 entry 一起入队）；
+    //   2. 设置页队列行：每行一个档位下拉，可事后改（不必删了重加）；
+    //   3. 会话面板：P1 行与 P2..Pn 行在模型名后显示档位胶囊（未指定则不显示）。
+    //
+    // 档位名一律来自适配器声明（host 侧 llm.resolveModelInfo 的 reasoning.efforts），
+    // 插件不猜、不写死。查询不到的三种情况分开表达，绝不混成一个"默认"：
+    //   查询中 → 「查档位…」；查询失败 → 「档位查询失败」；模型无档位 → 「无档位」（禁用）。
+
+    /** 档位查询结果缓存：`provider\0model` -> {state:'ok'|'fail', efforts, defaultEffort} */
+    const effortCache = new Map();
+    /** 同一模型的并发查询只发一次（添加对话框一开会勾很多行）。 */
+    const effortInflight = new Map();
+
+    /**
+     * 取一个 provider/model 的档位元数据（带缓存）。
+     * @param {object} host client 侧桥
+     * @param {string} provider
+     * @param {string} model
+     * @returns {Promise<{state:'ok'|'fail', efforts:Array<{id:string,name:string}>, defaultEffort:string|null}>}
+     */
+    function fetchEfforts(host, provider, model) {
+      const key = `${provider}\u0000${model}`;
+      const hit = effortCache.get(key);
+      if (hit) return Promise.resolve(hit);
+      const running = effortInflight.get(key);
+      if (running) return running;
+      const p = (async () => {
+        let out;
+        try {
+          const r = await host.modelEfforts(provider, model);
+          out = r && r.ok !== false
+            ? {
+                state: 'ok',
+                efforts: Array.isArray(r.efforts) ? r.efforts.filter((e) => e && typeof e.id === 'string' && e.id) : [],
+                defaultEffort: typeof r.defaultEffort === 'string' && r.defaultEffort ? r.defaultEffort : null,
+              }
+            : { state: 'fail', efforts: [], defaultEffort: null };
+        } catch {
+          out = { state: 'fail', efforts: [], defaultEffort: null };
+        }
+        // 只缓存成功结果：一次查询失败不该把下拉永久钉在"查询失败"上，
+        // 下次展开还会重试（网络/目录刚启动时查不到是常态）。
+        if (out.state === 'ok') effortCache.set(key, out);
+        return out;
+      })();
+      effortInflight.set(key, p);
+      p.finally(() => effortInflight.delete(key));
+      return p;
+    }
+
+    /** 队列行的档位值（缺省 = 未指定 = ''）。 */
+    function qValEffort(row) {
+      return row && typeof row.reasoningEffort === 'string' ? row.reasoningEffort : '';
+    }
+
+    /**
+     * 档位显示名：优先用适配器给的 name（"高"/"最高"这类词），没有再退回 id。
+     * @param {Array<{id:string,name:string}>} efforts
+     * @param {string} id
+     * @returns {string}
+     */
+    function effortName(efforts, id) {
+      if (!id) return t('effortDefault');
+      const hit = (efforts || []).find((e) => e.id === id);
+      return hit ? (hit.name || hit.id) : id;
+    }
+
+    /**
+     * 读取某条路由档位的 hook（给 useEfforts 用）。
+     * 组件外定义，避免每次渲染都换引用把 useEffect 打成死循环。
+     */
+    function useEfforts(host, provider, model) {
+      const [state, setState] = React.useState(() => {
+        const key = `${provider}\u0000${model}`;
+        const hit = effortCache.get(key);
+        return hit || { state: 'loading', efforts: [], defaultEffort: null };
+      });
+      React.useEffect(() => {
+        let alive = true;
+        const key = `${provider}\u0000${model}`;
+        const hit = effortCache.get(key);
+        if (hit) { setState(hit); return () => { alive = false; }; }
+        setState({ state: 'loading', efforts: [], defaultEffort: null });
+        fetchEfforts(host, provider, model).then((r) => {
+          if (alive) setState(r);
+        });
+        return () => { alive = false; };
+      }, [host, provider, model]);
+      return state;
+    }
+
+    /**
+     * 档位下拉（设置页队列行 / 添加对话框共用）。
+     *
+     * 刻意用原生 <select>：它能跟着宿主主题走、键鼠行为免费，且不引入浮层裁剪问题
+     * （这个插件已经为浮层吃过一次苦头 —— 面板必须 portal 才不被 composer 裁掉）。
+     *
+     * @param {object} props
+     * @param {object} props.host client 侧桥
+     * @param {string} props.provider
+     * @param {string} props.model
+     * @param {string} props.value 当前档位 id（'' = 默认/未指定）
+     * @param {(v:string)=>void} props.onChange
+     * @param {boolean} [props.compact] 紧凑模式（添加对话框行内用）
+     */
+    function EffortSelect({ host, provider, model, value, onChange, compact = false }) {
+      const info = useEfforts(host, provider, model);
+      const cur = typeof value === 'string' ? value : '';
+      // 三条降级路径都必须**看得见**：查询中/失败/无档位时不给一个能点却发不出去的假菜单。
+      const pending = info.state === 'loading';
+      const failed = info.state === 'fail';
+      const noEfforts = info.state === 'ok' && info.efforts.length === 0;
+      // 存着的档位已不在模型当前列表里 → 仍然列出来并标注，绝不悄悄换成默认。
+      const stale = cur !== '' && info.state === 'ok' && !info.efforts.some((e) => e.id === cur);
+      const base = {
+        fontSize: compact ? 11 : 12,
+        padding: compact ? '1px 4px' : '2px 6px',
+        borderRadius: 6,
+        border: '1px solid var(--dsw-elevation-stroke-color, var(--dsw-alias-label-secondary, #ddd))',
+        background: 'transparent',
+        color: 'inherit',
+        cursor: 'pointer',
+        flex: 'none',
+        maxWidth: compact ? 96 : 120,
+      };
+      const disabledStyle = { ...base, opacity: 0.55, cursor: 'not-allowed' };
+      if (pending || failed || noEfforts) {
+        const label = pending ? t('effortLoading') : failed ? t('effortFailed') : t('effortNone');
+        const title = pending ? t('effortLabel') : failed ? t('effortFailedTitle') : t('effortNoneTitle');
+        return h('span', { title, style: { ...disabledStyle, cursor: 'default' } }, label);
+      }
+      const options = [
+        h('option', { key: '__default', value: '' }, t('effortDefault')),
+        ...info.efforts.map((e) => h('option', { key: e.id, value: e.id }, e.name || e.id)),
+        ...(stale ? [h('option', { key: `__stale_${cur}`, value: cur }, `${cur} · ${t('effortStale')}`)] : []),
+      ];
+      return h('select', {
+        value: cur,
+        title: t('effortPickTitle'),
+        'aria-label': t('effortPickTitle'),
+        onChange: (e) => onChange(e.target.value || ''),
+        onClick: (e) => e.stopPropagation(), // 队列行整行可拖动/可点击切换，别让它抢事件
+        style: base,
+      }, options);
+    }
+
+    /**
+     * 只读档位胶囊（会话面板 / 添加对话框摘要用）。
+     * 未指定档位时返回 null —— 不替模型断言"默认"是哪个档，那属于编造。
+     * @param {string} effort 档位 id
+     * @param {string} [title] 悬浮说明
+     */
+    function effortBadge(effort, title) {
+      const id = typeof effort === 'string' ? effort : '';
+      if (!id) return null;
+      const c = 'var(--dsw-alias-label-secondary, #888)';
+      return h('span', {
+        title: title || t('effortLabel') + ': ' + id,
+        style: {
+          flex: 'none',
+          fontSize: 9.5,
+          lineHeight: '13px',
+          padding: '0 4px',
+          borderRadius: 4,
+          color: c,
+          border: '1px solid color-mix(in srgb, ' + c + ' 40%, transparent)',
+          background: 'transparent',
+          whiteSpace: 'nowrap',
+        },
+      }, id);
+    }
+
+    /**
+     * 会话面板用的「实际生效档位」胶囊：**每一行都显示**，哪怕用户没显式配置。
+     *
+     * 为什么不能只显示 reasoningEffort：队列里大多数条目是"没指定档位"的，
+     * 而没指定 ≠ 这条路由没有档位 —— 宿主会按目标模型自己声明的 defaultEffort 物化。
+     * 只显示显式值时，用户看到的是"这些模型都没有档位"，恰恰是错的。
+     *
+     * 展示优先级（都要能一眼看出"这值是不是我选的"）：
+     *   1. 用户显式配置 → 直接显示档位 id（实心边框，就是你的选择）；
+     *   2. 没配置、但模型声明了默认档 → 「默认·<id>」（虚线边框 = 不是你选的那个）；
+     *   3. 模型根本没声明推理能力 → 「无档位」；
+     *   4. 还在查询 / 查询失败 → 不渲染（宁可不显示，也不编一个值）。
+     *
+     * @param {object} props
+     * @param {object} props.host client 侧桥
+     * @param {string} props.provider
+     * @param {string} props.model
+     * @param {string} [props.effort] 该路由显式声明的档位（'' / 缺省 = 未指定）
+     * @param {string} [props.name] 悬浮说明里用的模型名
+     */
+    function EffortBadgeLive({ host, provider, model, effort, name }) {
+      const declared = typeof effort === 'string' ? effort.trim() : '';
+      // hooks 必须在任何提前返回之前调用（rules of hooks）
+      const info = useEfforts(host, provider, model);
+      const label = name || `${provider} / ${model}`;
+      if (declared) return effortBadge(declared, t('effortPanelTitle', { name: label }));
+      if (info.state !== 'ok') return null; // 查询中/失败：不猜
+      const def = info.defaultEffort;
+      if (def) {
+        const c = 'var(--dsw-alias-label-secondary, #888)';
+        return h('span', {
+          title: t('effortAutoTitle', { id: def }),
+          style: {
+            flex: 'none',
+            fontSize: 9.5,
+            lineHeight: '13px',
+            padding: '0 4px',
+            borderRadius: 4,
+            color: c,
+            opacity: 0.85,
+            border: '1px dashed color-mix(in srgb, ' + c + ' 45%, transparent)',
+            background: 'transparent',
+            whiteSpace: 'nowrap',
+          },
+        }, t('effortAuto', { id: def }));
+      }
+      if (info.efforts.length === 0) {
+        // 确实没有推理能力的模型：说出来，别留个空格让人以为漏渲染了。
+        return h('span', {
+          title: t('effortNoneTitle'),
+          style: {
+            flex: 'none', fontSize: 9.5, lineHeight: '13px', padding: '0 4px',
+            borderRadius: 4, color: 'var(--dsw-alias-label-secondary, #888)', opacity: 0.6,
+            whiteSpace: 'nowrap',
+          },
+        }, t('effortNone'));
+      }
+      return null;
     }
 
     /** 把毫秒数折成 "12s" / "8m" / "3h" 这种短标签。 */
@@ -1327,6 +1651,19 @@ window.__ModuleLoader__.load({
         q[i] = { ...q[i], paid: order[nextIdx] };
         await writeQueue(q);
       };
+
+      // 行内写回：改推理档位然后落 state 文件。
+      // '' = 不指定（删掉字段），让这条路由切过去时走目标模型自己的默认档——
+      // 这正是"没碰过档位"的老用户行为，不需要额外迁移。
+      const setRowEffort = async (i, effort) => {
+        const q = [...cfg.queue];
+        const row = { ...q[i] };
+        const v = typeof effort === 'string' ? effort.trim() : '';
+        if (v) row.reasoningEffort = v;
+        else delete row.reasoningEffort;
+        q[i] = row;
+        await writeQueue(q);
+      };
       // 手动探测全部（不跳过 paid）
       const probeAll = async () => {
         setProbing(true);
@@ -1457,6 +1794,16 @@ window.__ModuleLoader__.load({
                       : null,
                     probeBadge(snap?.probeStatus?.[`${r.provider}\u0000${r.model}`]),
                     circuitInfoIcon(entry, snap),
+                    // 推理档位：这条路由切过去时用哪个档位。
+                    // 与 paid 徽章并排、同样中性色——它既不是健康状态也不是价格，
+                    // 不能再抢健康颜色的通道（绿/黄/红只表示"还能不能用"）。
+                    h(EffortSelect, {
+                      host,
+                      provider: r.provider,
+                      model: r.model,
+                      value: qValEffort(r),
+                      onChange: (v) => setRowEffort(i, v),
+                    }),
                     // F3：免费/付费 小标记（像输入框 chip）——点 chip 本身即可切换
                     // title 写"点击后会发生什么"，不是"当前是什么"。
                     paidBadge(
@@ -1479,6 +1826,9 @@ window.__ModuleLoader__.load({
           h('button', { onClick: add, style: { ...btnSmall, marginTop: 8 } }, t('addModel')),
           // 费用标注用途说明：它是给用户看的备注，不参与排序/故障转移/自动判定。
           h('div', { style: { marginTop: 6, fontSize: 11, lineHeight: '16px', color: 'var(--dsw-alias-label-secondary)' } }, t('paidHint')),
+          // 档位说明：与费用标注分开写，因为两者语义完全不同（一个只是备注，
+          // 一个真的会改变发出去的请求参数）。
+          h('div', { style: { marginTop: 2, fontSize: 11, lineHeight: '16px', color: 'var(--dsw-alias-label-secondary)' } }, t('effortHint')),
           (probeNote || snap?.probingAll)
             ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
                 snap?.probingAll
@@ -1616,12 +1966,14 @@ window.__ModuleLoader__.load({
         ),
         pickerOpen
           ? h(ModelPicker, {
+              host,
               onClose: () => setPickerOpen(false),
               existing: cfg.queue.map((r) => `${r.provider}/${r.model}`),
               // F1 批量添加：勾选的条目按「先厂商、后组内序」追加; 已存在的防重复兜底
               onConfirm: async (selected) => {
                 setPickerOpen(false);
                 const clean = selected.filter((s) => !cfg.queue.some((r) => r.provider === s.provider && r.model === s.model));
+                // reasoningEffort 原样落盘（'' / 缺省 = 不指定，见 state.js 的 normalizeQueue）
                 if (clean.length) await writeQueue([...cfg.queue, ...clean]);
               },
             })
@@ -2296,7 +2648,21 @@ window.__ModuleLoader__.load({
                       p1DisplayName),
                     p1Follow
                       ? h('span', { style: { flex: '0 0 auto', fontSize: 9, color: mutedFg } }, t('sessionModelSuffix', { name: '' }))
-                      : null),
+                      : null,
+                    // P1 的档位优先用**宿主物化的真实值**（snap.p1.effort）——那是这一轮
+                    // 真正发出去的档位，最可信。宿主还没跑过请求时退回"该模型声明的默认档"
+                    // （虚线胶囊），让每一行都有档位可看，而不是 P1 孤零零没有档位。
+                    p1Entry && p1Entry.effort
+                      ? effortBadge(p1Entry.effort, t('effortPanelTitle', { name: p1DisplayName }))
+                      : (hostSessionModel
+                          ? h(EffortBadgeLive, {
+                              host,
+                              provider: hostSessionModel.provider,
+                              model: hostSessionModel.model,
+                              effort: '',
+                              name: p1DisplayName,
+                            })
+                          : null)),
                   p1IsCurrent
                     ? h('span', { style: currentPillStyle() }, t('currentTag'))
                     : (startHere ? h('span', { style: { fontSize: 8, color: mutedFg, opacity: 0.8 } }, t('startTag')) : null),
@@ -2326,6 +2692,16 @@ window.__ModuleLoader__.load({
                         h('span', { style: idxChipStyle(isActive) }, `P${e.index + (p1Follow ? 1 : 0) + 1}`),
                         h('span', { style: { flex: 1, minWidth: 0, opacity: isActive ? 1 : 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 4 } },
                           h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 520 } }, `${e.provider} / ${e.model}`),
+                          // 档位胶囊：**每条路由都显示**。显式配置→实心胶囊（你选的），
+                          // 没配置但模型有默认档→虚线「默认·xxx」，没推理能力→「无档位」。
+                          // 只显示显式值的话，用户看到的是"这些模型都没有档位"，那是错的。
+                          h(EffortBadgeLive, {
+                            host,
+                            provider: e.provider,
+                            model: e.model,
+                            effort: e.reasoningEffort,
+                            name: `${e.provider} / ${e.model}`,
+                          }),
                           paidBadge(e.paid),
                         ),
                         isActive
@@ -2621,6 +2997,21 @@ window.__ModuleLoader__.load({
           ],
           result: { mode: 'src-json' },
         },
+        // 推理档位查询：给设置页/添加对话框的档位下拉用。
+        // ⚠️ 参数表必须与实现签名严格一致（provider, model 两个实参、都是 string）：
+        // 网关按声明校验实参个数，历史上 pingAll 就因为声明 1 个而调用点传 0 个被全拒。
+        {
+          id: 'dsh-model-fallback-queue#dsh-model-fallback-queue/modelEfforts',
+          service: 'FallbackQueueService',
+          namespace: 'dsh-model-fallback-queue',
+          method: 'modelEfforts',
+          invocation: { kind: 'direct' },
+          parameters: [
+            { name: 'provider', wire: 'provider', source: 'json', codec: jsonCodec('dsh-model-fallback-queue#Provider') },
+            { name: 'model', wire: 'model', source: 'json', codec: jsonCodec('dsh-model-fallback-queue#Model') },
+          ],
+          result: { mode: 'src-json' },
+        },
       ],
     };
 
@@ -2803,6 +3194,20 @@ window.__ModuleLoader__.load({
               return unwrapEnvelope(r);
             } catch (e) {
               console.warn('[fallback-queue] reviveRoute failed', e);
+              return null;
+            }
+          },
+          /**
+           * 查一条 provider/model 的推理档位（设置页下拉 / 添加对话框下拉共用）。
+           * 返回裸值 {ok, efforts:[{id,name,description?}], defaultEffort, supported}；
+           * 拿不到（旧 host / RPC 未挂载）时返回 null，由 UI 显示「档位查询失败」。
+           */
+          async modelEfforts(provider, model) {
+            try {
+              const r = await rpcFace?.modelEfforts?.(provider, model);
+              return unwrapEnvelope(r);
+            } catch (e) {
+              console.warn('[fallback-queue] modelEfforts failed', e);
               return null;
             }
           },

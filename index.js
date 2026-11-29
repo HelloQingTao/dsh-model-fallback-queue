@@ -359,25 +359,75 @@ function adaptMessagesForRoute(messages, route, config = {}, hooks = {}) {
 }
 
 /**
- * 队列里一条路由对应的子请求参数：换路由 + 剥掉上一台适配器物化的控制字段 + 历史适配。
+ * 队列里一条路由对应的子请求参数：换路由 + 重设推理档位 + 剥掉上一台适配器物化的
+ * 输出上限 + 历史适配。
  *
  * 不换路由时原样返回（只换 provider/model 是恒等变换），保持单路由请求的既有行为。
  *
+ * 关于 reasoningEffort：P1 的档位是**上一台模型的能力选择**，目标模型未必认它，
+ * 所以换路由时必须重设而不是沿用。重设规则（见 routeEffort）：
+ *   - 队列条目声明了 reasoningEffort 且目标模型当前确实提供该档位 → 用它；
+ *   - 否则 delete —— 让宿主的 prepareCall 物化目标模型自己声明的 defaultEffort。
+ * 绝不能把 P1 的值原样带过去：那正是宿主 0ms 本地拒错
+ * UNSUPPORTED_REASONING_EFFORT 的来源。
+ *
  * @param {object} options 宿主 llm.stream 的原始请求（provider/model 为 P1）
- * @param {{provider: string, model: string}} route 实际要试的路由
+ * @param {{provider: string, model: string, reasoningEffort?: string}} route 实际要试的路由
  * @param {object} config 插件配置
- * @param {{onAdapted?: (count: number) => void}} hooks 历史适配计数回调
+ * @param {{onAdapted?: (count: number) => void, effortsOf?: (route: object) => Set<string>|null}} hooks
+ *   历史适配计数回调；effortsOf 给出目标模型当前可用的档位集合（null/undefined = 未知）
  * @returns {object} 可直接下发给宿主 llm.stream 的请求
  */
 function routeCallOptions(options, route, config = {}, hooks = {}) {
   const routeChanged = options.provider !== route.provider || options.model !== route.model;
   const next = { ...options, provider: route.provider, model: route.model };
   if (!routeChanged) return next;
-  delete next.reasoningEffort;
+  // maxTokens 是 P1 适配器物化出来的（DeepSeek 256k），原样带给上限更低的网关会 400；
+  // 剥掉后由目标模型经宿主的 prepareCall 解析自己的默认值。
   delete next.maxTokens;
+  const effort = routeEffort(route, hooks.effortsOf);
+  if (effort) next.reasoningEffort = effort;
+  else delete next.reasoningEffort;
   const adapted = adaptMessagesForRoute(options.messages, route, config, hooks);
   if (adapted !== options.messages) next.messages = adapted;
   return next;
+}
+
+/**
+ * 某条队列路由**实际应该带哪个推理档位**（undefined = 不指定，走目标模型默认档）。
+ *
+ * 两道闸，缺一不可：
+ *   1. 条目上声明了档位（用户在添加/设置页选的）；
+ *   2. 目标模型当前确实提供这个档位（effortsOf 能查到时必须命中）。
+ *
+ * 第 2 道是必需的兜底，而且**空集合也算"查到了"**，这一点很关键：
+ * 宿主的 resolveCallWithInfo 在模型 `reasoning === undefined`（完全没声明推理能力）
+ * 却收到显式 effort 时，会直接抛 UNSUPPORTED_REASONING_EFFORT（0ms 本地拒绝，请求
+ * 根本没出去）。插件把它归类为 capability（不熔断但跳路由），用户看到的就是
+ * "这条模型莫名被跳过"。所以"确知它没有档位"时必须删掉字段，而不是信任声明硬发。
+ *
+ * 只有**真的查不到**（effortsOf 返回 null/undefined，例如查询超时、适配器不支持
+ * 查询）才信任条目的声明 —— 区分"确知为空"与"未知"是这段逻辑的全部要点。
+ *
+ * @param {{reasoningEffort?: string}} route 队列条目
+ * @param {(route: object) => Set<string>|null|undefined} [effortsOf] 目标模型可用档位集合
+ *   Set（含空 Set）= 确知的档位集合；null/undefined = 未知
+ * @returns {string|undefined}
+ */
+function routeEffort(route, effortsOf) {
+  const declared = route && typeof route.reasoningEffort === 'string' ? route.reasoningEffort.trim() : '';
+  if (!declared) return undefined;
+  if (typeof effortsOf !== 'function') return declared;
+  let known;
+  try {
+    known = effortsOf(route);
+  } catch {
+    return declared; // 查询本身出错不算"模型不支持"，别因此丢掉用户的选择
+  }
+  // 未知（没查到）→ 信任条目的声明
+  if (!(known instanceof Set)) return declared;
+  // 确知（含空集合）→ 必须命中，否则会 0ms 被宿主拒
+  return known.has(declared) ? declared : undefined;
 }
 
 function createRouter(config, log) {
@@ -413,6 +463,40 @@ function createRouter(config, log) {
       if (v) return v;
     }
     return sessionModel;
+  }
+
+  // ---- P1 的推理档位（只读展示用） ----
+  // 宿主在 agent 步骤准备阶段就把 selection.reasoningEffort 物化进请求（取不到时
+  // 由适配器物化成它自己的默认档），所以 llm/stream 收到的 options.reasoningEffort
+  // 就是 P1 这一轮的真实档位。插件不改 selection、也不丢这个值（P1 放行时原样透传），
+  // 记下来只为了在面板上把「当前会话模型用什么档位」显示出来。
+  let sessionEffort = null; // { provider, model, effort } | null（全局最近一次）
+  const sessionEffortBySession = new Map(); // sessionId -> { provider, model, effort }
+  /** 记录某会话 P1 的档位（effort 缺省 = 该模型走适配器默认档，不编一个值出来） */
+  function noteSessionEffort(sessionId, provider, model, effort) {
+    if (!provider || !model) return;
+    const value = typeof effort === 'string' && effort ? effort : null;
+    const rec = { provider, model, effort: value };
+    if (typeof sessionId === 'string' && sessionId) {
+      const prev = sessionEffortBySession.get(sessionId);
+      if (!prev || prev.provider !== provider || prev.model !== model || prev.effort !== value) {
+        sessionEffortBySession.set(sessionId, rec);
+      }
+    }
+    if (!sessionEffort
+      || sessionEffort.provider !== provider
+      || sessionEffort.model !== model
+      || sessionEffort.effort !== value) {
+      sessionEffort = rec;
+    }
+  }
+  /** 取某会话 P1 的档位（无会话上下文/未记录 → 全局快照） */
+  function sessionEffortFor(sessionId) {
+    if (typeof sessionId === 'string' && sessionId) {
+      const v = sessionEffortBySession.get(sessionId);
+      if (v) return v;
+    }
+    return sessionEffort;
   }
   /**
    * P1 槽的位置：
@@ -810,6 +894,9 @@ function createRouter(config, log) {
     p1Position,
     sessionModelFor,
     noteSessionModel,
+    // P1 的推理档位（llm/stream 里从宿主物化的请求上记下，snapshot 只读展示）
+    sessionEffortFor,
+    noteSessionEffort,
     staleHalfOpen,
     PROBE_TIMEOUT_MS,
     sessionCursor,
@@ -1173,11 +1260,26 @@ function createRouter(config, log) {
         sessionModel: sessionModel ? { ...sessionModel } : null, // 闭包内 let，见上方声明
         // 按会话的会话模型：客户端按自己会话取，多会话下 P1 行名不会互相串
         sessionModelBySession: Object.fromEntries(sessionModelBySession),
+        // P1 的推理档位（宿主物化进请求的值，null = 走适配器默认档）。
+        // 全局镜像 + 按会话映射，理由与 sessionModel 完全一致。
+        sessionEffort: sessionEffort ? { ...sessionEffort } : null,
+        sessionEffortBySession: Object.fromEntries(sessionEffortBySession),
         // P1 槽自己的电路视图（p1Follow 下 P1 = 会话模型，不在 config.queue 里）。
         // 老客户端读不到它会退回 entries[0]，保持向后兼容。
         // 按调用方 sessionId 取模型：P1 行名与健康态必须来自同一个会话。
         p1: config.p1Follow && p1Model
-          ? { provider: p1Model.provider, model: p1Model.model, sessionId: sid, ...view(p1Model) }
+          ? {
+              provider: p1Model.provider,
+              model: p1Model.model,
+              sessionId: sid,
+              // P1 的档位（宿主物化的真实值；null = 该模型走适配器默认档）。
+              // 只有记录里的 provider/model 与 P1 一致时才给，避免换了模型后显示旧档位。
+              effort: (() => {
+                const rec = sessionEffortFor(sid);
+                return rec && rec.provider === p1Model.provider && rec.model === p1Model.model ? rec.effort : null;
+              })(),
+              ...view(p1Model),
+            }
           : null,
         lastSwitch: runtime.lastSwitch,
         // 手动切换后的等待位：UI 用它显示「已切到 P3，等下次请求确认」。
@@ -1211,6 +1313,8 @@ function createRouter(config, log) {
           // F3/F1 前端需要的新字段：paid（免费/付费）、tier（厂商分组）
           paid: r.paid === 'free' || r.paid === 'paid' ? r.paid : 'unknown',
           tier: typeof r.tier === 'string' && r.tier ? r.tier : null,
+          // 队列条目上声明的推理档位；null = 未指定（换路由时走目标模型默认档）
+          reasoningEffort: typeof r.reasoningEffort === 'string' && r.reasoningEffort ? r.reasoningEffort : null,
           ...view(r),
         })),
         // F4 全员 ping 进度指示：探测中为 true 时前端按钮置灰并显示 n/N 进度
@@ -1326,6 +1430,32 @@ class FallbackQueueService extends TypertRemoteService {
     return { queue: this.config.queue || [] };
   }
 
+  /**
+   * 查询某个 provider/model 支持的推理档位（设置页下拉与「添加模型」下拉共用）。
+   *
+   * 只读、不改任何状态：数据来自宿主 `llm.resolveModelInfo`（即适配器自己声明的
+   * capabilities），插件不猜档位名。查询失败/该模型没有 reasoning 声明时返回空列表
+   * —— 空列表就是"这个模型没有档位可选"，UI 据此显示「无档位」并禁用下拉，
+   * 而不是显示一个发了就会被拒的假菜单。
+   *
+   * @param {string} provider
+   * @param {string} model
+   * @returns {Promise<{ok: boolean, efforts: Array<{id: string, name: string, description?: string}>, defaultEffort: string|null, supported: boolean, reason?: string}>}
+   */
+  async modelEfforts(provider, model) {
+    if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) {
+      return { ok: false, efforts: [], defaultEffort: null, supported: false, reason: 'bad-request' };
+    }
+    if (!serviceBridge?.queryEfforts) {
+      return { ok: false, efforts: [], defaultEffort: null, supported: false, reason: 'unavailable' };
+    }
+    try {
+      return await serviceBridge.queryEfforts(provider, model);
+    } catch (e) {
+      return { ok: false, efforts: [], defaultEffort: null, supported: false, reason: 'error', error: e?.message };
+    }
+  }
+
   /** 写队列顺序：只落 state 文件，不碰 settings → 不触发主题重算 */
   async setQueue(queue) {
     const ok = await serviceBridge.saveQueue(queue);
@@ -1399,7 +1529,7 @@ class FallbackQueueService extends TypertRemoteService {
     return this.router.reviveRoute(target);
   }
 }
-markRemoteMethods(FallbackQueueService.prototype, ['snapshot', 'probe', 'manualFailback', 'getQueue', 'setQueue', 'pingAll', 'pingQueue', 'probeReal', 'reviveRoute']);
+markRemoteMethods(FallbackQueueService.prototype, ['snapshot', 'probe', 'manualFailback', 'getQueue', 'setQueue', 'pingAll', 'pingQueue', 'probeReal', 'reviveRoute', 'modelEfforts']);
 
 export const inject = ['settings', 'llm'];
 
@@ -2283,7 +2413,10 @@ export function apply(ctx, pluginConfig = {}) {
       const k = `${r.provider}\u0000${r.model}`;
       if (seen.has(k)) return;
       seen.add(k);
-      list.push({ provider: r.provider, model: r.model });
+      // reasoningEffort 必须跟着走：链上的路由对象就是派发时的入参，在这里瘦身会
+      // 让用户在设置页选的档位静默失效（routeCallOptions 读不到 → 回退默认档）。
+      const effort = typeof r.reasoningEffort === 'string' && r.reasoningEffort ? r.reasoningEffort : undefined;
+      list.push({ provider: r.provider, model: r.model, ...(effort ? { reasoningEffort: effort } : {}) });
     };
     // 环位置：p1Follow 下 P1 槽是 -1，其余是队列下标；静态模式下就是 0..n-1。
     const p1Pos = config.p1Follow ? -1 : 0;
@@ -2365,7 +2498,118 @@ export function apply(ctx, pluginConfig = {}) {
   }
 
   /**
-   * 子请求参数：换成真实路由，剥掉上一台模型的推理档位/输出上限，并适配历史 thinking。
+   * 目标模型当前可用的推理档位集合（provider␀model → Set<effortId>）。
+   *
+   * 为什么要有这一层：用户在队列条目上存了档位，但档位是**远端目录**决定的，
+   * 厂商随时可能改名/删档。把已不存在的档位直接发给宿主，宿主的 resolveCallWithInfo
+   * 会在发请求之前 0ms 抛 UNSUPPORTED_REASONING_EFFORT，插件把它归为 capability
+   * （不熔断，但跳路由）——表现就是"这条模型莫名被跳过"，非常难查。
+   * 所以派发前先用目标模型的真实 efforts 兜底一次。
+   *
+   * 缓存策略：只缓存**成功**结果（有时间上限），失败/未知不缓存也不下结论——
+   * 查不到就信任条目声明（见 routeEffort），绝不因为一次查询失败丢掉用户的选择。
+   */
+  const effortsCache = new Map(); // `provider\u0000model` -> { at, efforts: Set<string> }
+  const EFFORTS_TTL_MS = 5 * 60_000;
+  // 档位查询的超时上限：有些适配器的 resolveModel 会触发一次远端模型目录拉取，
+  // 卡住的话会**拖延故障切换**（用户看到的是"P1 挂了之后卡住几秒才切走"）。
+  // 超时按"查不到"处理——routeEffort 会信任条目声明，不会因此丢掉用户的选择。
+  const EFFORTS_TIMEOUT_MS = 3_000;
+
+  /**
+   * 读一个 provider/model 的档位元数据（含展示名与默认档）。
+   *
+   * 给 UI 用的完整形态：`efforts` 带 name（下拉里显示"最高/高/中"这类词），
+   * `defaultEffort` 让下拉能标出"默认"是哪个。派发路径只用 id 集合，但那两个字段
+   * 本来就是同一次查询的结果，分开查两遍没意义。
+   *
+   * @param {string} provider
+   * @param {string} model
+   * @returns {Promise<{ok: boolean, efforts: Array<{id:string,name:string,description?:string}>, defaultEffort: string|null, supported: boolean, reason?: string}>}
+   *   supported=false 表示这个模型根本没声明推理能力（不是查询失败）
+   */
+  async function queryEfforts(provider, model) {
+    if (!llm?.resolveModelInfo && !llm?.resolveModel) {
+      return { ok: false, efforts: [], defaultEffort: null, supported: false, reason: 'no-llm' };
+    }
+    try {
+      const info = llm.resolveModelInfo
+        ? await llm.resolveModelInfo(provider, model)
+        : await llm.resolveModel(provider, model);
+      const reasoning = info?.reasoning;
+      const list = Array.isArray(reasoning?.efforts) ? reasoning.efforts : [];
+      const efforts = list
+        .map((e) => (typeof e === 'string' ? { id: e, name: e } : {
+          id: typeof e?.id === 'string' ? e.id : '',
+          name: typeof e?.name === 'string' && e.name ? e.name : String(e?.id ?? ''),
+          ...(typeof e?.description === 'string' && e.description ? { description: e.description } : {}),
+        }))
+        .filter((e) => e.id);
+      // 顺手填派发用的 id 缓存：UI 查过之后，同一次派发就不必再查一遍
+      effortsCache.set(`${provider}\u0000${model}`, { at: Date.now(), efforts: new Set(efforts.map((e) => e.id)) });
+      const def = typeof reasoning?.defaultEffort === 'string' && reasoning.defaultEffort ? reasoning.defaultEffort : null;
+      return { ok: true, efforts, defaultEffort: def, supported: efforts.length > 0 };
+    } catch (e) {
+      ctx.logger?.info?.('[fallback-queue] modelEfforts failed for %s/%s: %s', provider, model, e?.message);
+      return { ok: false, efforts: [], defaultEffort: null, supported: false, reason: 'error', error: e?.message };
+    }
+  }
+
+  /**
+   * 查一条路由的档位集合；未缓存/过期就向适配器要一次。失败/超时返回 null（= 未知）。
+   *
+   * 超时用竞速实现：这里拿不到宿主的 signal，所以用一个计时器让 Promise 先返回 null，
+   * 剩下的查询结果丢弃即可（下次命中缓存或重查）。
+   */
+  async function loadEfforts(route) {
+    if (!llm?.resolveModelInfo && !llm?.resolveModel) return null;
+    const key = `${route.provider}\u0000${route.model}`;
+    const hit = effortsCache.get(key);
+    const now = Date.now();
+    if (hit && now - hit.at < EFFORTS_TTL_MS) return hit.efforts;
+    const query = (llm.resolveModelInfo
+      ? llm.resolveModelInfo(route.provider, route.model)
+      : llm.resolveModel(route.provider, route.model));
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), EFFORTS_TIMEOUT_MS);
+      if (timer.unref) timer.unref();
+    });
+    try {
+      const info = await Promise.race([query, timeout]);
+      if (info === null) {
+        ctx.logger?.info?.('[fallback-queue] effort lookup timed out for %s/%s', route.provider, route.model);
+        return null;
+      }
+      const list = info?.reasoning?.efforts;
+      if (!Array.isArray(list)) {
+        // 模型没有声明 reasoning：缓存成空集合，派发时表现为"不指定档位"
+        effortsCache.set(key, { at: now, efforts: new Set() });
+        return new Set();
+      }
+      const efforts = new Set(list.map((e) => (typeof e === 'string' ? e : e?.id)).filter((id) => typeof id === 'string' && id));
+      effortsCache.set(key, { at: now, efforts });
+      return efforts;
+    } catch (e) {
+      ctx.logger?.info?.('[fallback-queue] effort lookup failed for %s/%s: %s', route.provider, route.model, e?.message);
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 预热/读取档位缓存（同步读）。派发路径先用它做同步兜底：已经查过的路由立刻
+   * 生效，没查过的第一条请求沿用条目声明，同时异步补查（下一次就准了）。
+   */
+  function cachedEfforts(route) {
+    const hit = effortsCache.get(`${route.provider}\u0000${route.model}`);
+    if (!hit) return null;
+    return Date.now() - hit.at < EFFORTS_TTL_MS ? hit.efforts : null;
+  }
+
+  /**
+   * 子请求参数：换成真实路由，按队列条目重设推理档位，并适配历史 thinking。
    *
    * 换路由时必须重算适配器默认值：maxTokens 是 P1 适配器物化出来的（DeepSeek 256k），
    * 原样带给上限更低的网关会 400；reasoningEffort 是上一台模型的能力选择，目标模型
@@ -2380,6 +2624,7 @@ export function apply(ctx, pluginConfig = {}) {
         route.model,
         count,
       ),
+      effortsOf: cachedEfforts,
     });
   }
 
@@ -2526,6 +2771,12 @@ export function apply(ctx, pluginConfig = {}) {
       markRequest('sent');
       let sub;
       try {
+        // 档位兜底：条目声明了档位时才去查目标模型的真实 efforts（未声明则零成本跳过）。
+        // 查到了 → 派发时按"目标当前是否提供该档位"决定用它还是回退默认档；
+        // 查不到 → routeEffort 信任条目声明。
+        if (route && typeof route.reasoningEffort === 'string' && route.reasoningEffort) {
+          await loadEfforts(route);
+        }
         const subOpts = subCallOptions(options, route);
         internalStreamOptions.add(subOpts);
         sub = llm.stream(subOpts);
@@ -2678,6 +2929,10 @@ export function apply(ctx, pluginConfig = {}) {
       if (!router.sessionModelFor(sessionId) && options.provider && options.model) {
         router.noteSessionModel(sessionId, options.provider, options.model);
       }
+      // P1 的档位：宿主已把它物化进请求，记下来供面板显示（不改请求本身）。
+      if (options.provider && options.model) {
+        router.noteSessionEffort(sessionId, options.provider, options.model, options.reasoningEffort);
+      }
       return runFallbackChain(options);
     } catch (e) {
       ctx.logger?.warn?.('[fallback-queue] llm/stream wrap failed: %s', e?.message);
@@ -2700,7 +2955,7 @@ export function apply(ctx, pluginConfig = {}) {
     })().catch((e) => ctx.logger?.warn?.('[fallback-queue] boot load failed: %s', e?.message));
   });
   // ---- 运行态 RPC 服务 ----
-  serviceBridge = { router, config, saveSettings, saveQueue, probeAllRoutes, probeRoute, probeRealRoute };
+  serviceBridge = { router, config, saveSettings, saveQueue, probeAllRoutes, probeRoute, probeRealRoute, queryEfforts };
   ctx.effect(() => ctx.plugin(FallbackQueueService), 'fallback-queue rpc service');
   ctx.effect(() => () => {
     serviceBridge = null;

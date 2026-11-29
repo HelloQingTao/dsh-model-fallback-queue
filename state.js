@@ -44,12 +44,16 @@ export function statePath() {
  * 只保留 {provider, model} 都是非空字符串的条目；每条补齐 v2 字段：
  *   - tier: 可选厂商分组标签（如 "A"/"B" 或厂商 id），仅用于 UI 分组展示
  *   - paid: 'free'|'paid'|'unknown'，默认 'unknown'（不瞎猜免费/付费）
+ *   - reasoningEffort: 可选推理档位 id（如 'high'/'max'）；缺字段 = 该路由不指定档位，
+ *     切换到它时用目标模型自己的默认档。**原样保存**，不做白名单校验——档位名由各
+ *     适配器声明，插件不猜；合法性由派发层按"目标模型当前是否提供"兜底（见 index.js
+ *     的 routeEffort）。
  * 其余字段丢弃。
  *
  * 顺序：数组顺序就是唯一真相 = 界面顺序 = 尝试顺序（方案A：纯物理序，不再有
  * 隐藏的「大保底」参与排序）。历史文件里遗留的 extra 字段在读入时被丢弃。
  * @param {unknown} raw
- * @returns {Array<{provider: string, model: string, paid: 'free'|'paid'|'unknown', tier?: string}>}
+ * @returns {Array<{provider: string, model: string, paid: 'free'|'paid'|'unknown', tier?: string, reasoningEffort?: string}>}
  */
 export function normalizeQueue(raw) {
   if (!Array.isArray(raw)) return [];
@@ -64,6 +68,9 @@ export function normalizeQueue(raw) {
       model,
       paid: item.paid === 'free' || item.paid === 'paid' ? item.paid : 'unknown',
       ...(typeof item.tier === 'string' && item.tier ? { tier: item.tier } : {}),
+      ...(typeof item.reasoningEffort === 'string' && item.reasoningEffort.trim()
+        ? { reasoningEffort: item.reasoningEffort.trim() }
+        : {}),
     });
   }
   return out;

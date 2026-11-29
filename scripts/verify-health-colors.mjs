@@ -147,7 +147,8 @@ mustMatch('revivable 要求探测发生在这次熔断之后', index, /\(c\.last
 mustMatch('reviveRoute 只降到 half_open（不是无条件复原）', index, /function reviveRoute\(route\)[\s\S]{0,400}?c\.state = CIRCUIT\.HALF_OPEN/);
 mustMatch('reviveRoute 校验证据（没有熔断后探测成功就拒绝）', index, /if \(!isRevivable\(route\)\) return \{ ok: false, reason: 'no-evidence' \}/);
 mustMatch('reviveRoute 已挂 RPC 服务', index, /reviveRoute\(index, sessionId\)/);
-mustMatch('reviveRoute 已挂 markRemoteMethods', index, /'reviveRoute'\]/);
+// 断言"列表里有 reviveRoute"而不是"reviveRoute 是最后一个"——后者一加新方法就误报。
+mustMatch('reviveRoute 已挂 markRemoteMethods', index, /'reviveRoute'\s*[,>\]\}]/);
 mustMatch('reviveRoute 已在 client 声明', client, /method: 'reviveRoute'/);
 mustMatch('前端有可恢复状态文案', client, /stateRevivable: '可恢复'/);
 mustMatch('前端红色里先判 revivable', client, /if \(e\.revivable\) \{\s*\n\s*return \{\s*\n?\s*tone: 'warn'/);

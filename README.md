@@ -104,6 +104,41 @@ dsh plugin --profile web add dsh-model-fallback-queue
 
 > 三档都按**会话隔离**：每个会话各自记「锚点」（上一轮真正作答成功的那条路由），新消息的换路链从锚点起跑，不再每条消息都从 P1 重撞一遍。探测回切/手动回切只决定「锚点是否自动回到 P1」，不影响锚点本身的按会话隔离。
 
+**推理档位（reasoning effort）**
+
+每条后备路由可以声明自己的推理档位。添加模型时勾选后即可选择，设置页队列行也能随时改。
+
+> 「默认」= **不指定档位**，切到这条路由时用目标模型自己声明的默认档。
+> 不选时行为与没有这个功能时完全一致。
+
+派发时的决策（按优先级）：
+
+| 条目声明的档位 | 目标模型档位情况 | 实际发出 |
+| --- | --- | --- |
+| 有 | 提供该档位 | 该档位 |
+| 有 | 不提供（厂商改名/删档） | 不带 effort 字段 → 走默认档 |
+| 有 | **确知没有任何档位** | 不带 effort 字段 → 走默认档 |
+| 无 | — | 不带 effort 字段 → 走默认档 |
+| 有 | **查不到**（超时/查询失败） | 该档位（信任你的选择） |
+
+> 「确知为空」与「未知」必须区分：宿主的 `resolveCallWithInfo` 对没有声明推理能力的模型
+> 收到显式 effort 时会直接以 `UNSUPPORTED_REASONING_EFFORT` 拒绝（0ms 本地拒错，请求
+> 根本没发出去）。所以「查到了、它没有档位」必须删字段，只有「真的查不到」才信任声明。
+
+会话芯片面板里**每一行**都显示档位：
+
+| 显示 | 含义 |
+| --- | --- |
+| `off` / `high`…（实心边框） | 你为这条路由**显式配置**的档位 |
+| `默认·<id>`（虚线边框） | 没配置 → 切过去时用**模型自己声明的默认档** |
+| `无档位` | 该模型没有声明任何推理档位 |
+
+> 未配置的也要显示：队列里大多数条目是「没指定档位」的，而**没指定 ≠ 这条模型没有档位**
+> —— 宿主会按模型的 `defaultEffort` 物化。只显示显式值时，看到的会是"这些模型都没有档位"，
+> 恰恰是错的。虚线边框用来区分「你选的」和「模型自带的」。
+
+档位名一律取自适配器声明（`llm.resolveModelInfo` 的 `reasoning.efforts`），插件不猜、不写死。
+
 ### 配置项
 
 | 字段 | 默认值 | 说明 | 设置页可改 |
@@ -215,6 +250,44 @@ On every switch the core “model switched” notice appears in the session and 
 | **Sticky** (default) | Once on P2 it stays there while P2 works, even after P1 recovers; if P2 also fails it walks forward and only wraps back to P1 as a last resort. |
 | **Probe back** | After P1's cooldown expires the next real request probes P1; success keeps it, failure returns to P2 (5-minute debounce, no extra probe traffic). |
 | **Manual** | Never returns to P1 automatically — use “Back to P1” in the chip panel. |
+
+**Reasoning effort**
+
+Every fallback route can declare its own reasoning effort. Pick one when adding a model, or change it later from the settings queue rows.
+
+> "Default" means **unspecified**: switching to that route uses the target model's own declared default effort.
+> Leaving it alone behaves exactly as it did before this feature existed.
+
+Dispatch decision, in priority order:
+
+| Route declares | Target model | Actually sent |
+| --- | --- | --- |
+| an effort | offers it | that effort |
+| an effort | does not offer it (renamed/removed upstream) | no effort field → model default |
+| an effort | **known to have none** | no effort field → model default |
+| nothing | — | no effort field → model default |
+| an effort | **unknown** (timeout / lookup failed) | that effort (trusts your choice) |
+
+> "Known empty" and "unknown" must stay distinct: for a model that declares no reasoning
+> capability the host's `resolveCallWithInfo` rejects an explicit effort with
+> `UNSUPPORTED_REASONING_EFFORT` (0 ms, before any provider I/O). So a route known to have
+> no efforts must drop the field; only a genuinely unknown lookup falls back to trusting it.
+
+The session chip panel shows an effort badge on **every** row:
+
+| Badge | Meaning |
+| --- | --- |
+| `off` / `high`… (solid border) | an effort **you configured** for this route |
+| `default · <id>` (dashed border) | unconfigured → the model's **own default** effort is used |
+| `no efforts` | this model declares no reasoning capabilities |
+
+> Unconfigured routes are shown on purpose: most queue entries specify nothing, and
+> **unspecified does not mean the model has no efforts** — the host materializes its
+> `defaultEffort`. Showing only explicit values makes it look like none of the models have
+> efforts, which is wrong. The dashed border separates "your pick" from "the model's own".
+
+Effort ids always come from what the adapter declares (`llm.resolveModelInfo` →
+`reasoning.efforts`); the plugin never guesses or hardcodes them.
 
 ### Configuration
 

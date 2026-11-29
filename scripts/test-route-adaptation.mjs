@@ -63,12 +63,15 @@ function extractFunction(src, name) {
   throw new Error(`unbalanced braces for ${name}`);
 }
 
-// routeCallOptions → adaptMessagesForRoute → messageReplayIsNative / nativeReplayKindMap / providerList
+// routeCallOptions → routeEffort / adaptMessagesForRoute → messageReplayIsNative / nativeReplayKindMap / providerList
+// routeEffort 是 routeCallOptions 的依赖（换路由时重设推理档位），必须一起截进沙箱，
+// 否则 routeCallOptions 求值时会 ReferenceError。
 const names = [
   'providerList',
   'nativeReplayKindMap',
   'messageReplayIsNative',
   'adaptMessagesForRoute',
+  'routeEffort',
   'routeCallOptions',
 ];
 const bundle = names.map((name) => extractFunction(indexSrc, name)).join('\n');
