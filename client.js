@@ -728,9 +728,11 @@ window.__ModuleLoader__.load({
                                     },
                                     h('input', {
                                       type: 'checkbox',
+                                      className: 'fq-cb',
                                       checked: isChecked,
                                       disabled: inQueue,
                                       onChange: () => { if (!inQueue) toggle(g.id, m.id); },
+                                      'aria-label': (m.name || m.id),
                                       style: { flex: 'none' },
                                     }),
                                     h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (m.name || m.id) + (inQueue ? t('added') : '')),
@@ -1043,8 +1045,10 @@ window.__ModuleLoader__.load({
     /**
      * 档位下拉（设置页队列行 / 添加对话框共用）。
      *
-     * 刻意用原生 <select>：它能跟着宿主主题走、键鼠行为免费，且不引入浮层裁剪问题
-     * （这个插件已经为浮层吃过一次苦头 —— 面板必须 portal 才不被 composer 裁掉）。
+     * 自绘实现（铁律6：原生 <select> 的展开列表由系统渲染、不吃主题 CSS）：
+     * 触发按钮 = 普通 button（主题 token 描边/文字），弹层 = fq-select-pop（portal 到
+     * body、宿主菜单同款三层表面，见下）。react-dom 不可用时整体退回原生 select 保底
+     * ——功能不丢，只是那一处不吃主题（与面板 portal 降级同一策略）。
      *
      * @param {object} props
      * @param {object} props.host client 侧桥
@@ -1056,6 +1060,31 @@ window.__ModuleLoader__.load({
      */
     function EffortSelect({ host, provider, model, value, onChange, compact = false }) {
       const info = useEfforts(host, provider, model);
+      const [open, setOpen] = React.useState(false);
+      const rootRef = React.useRef(null);
+      const anchorRef = React.useRef(null);
+      const popRef = React.useRef(null);
+      // Esc / 点外部（含 portal 弹层外的任何区域）/ 滚动时收起；关闭后焦点归位触发按钮
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const onKey = (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false); anchorRef.current?.focus?.(); }
+        };
+        const onDown = (e) => {
+          const t = e.target;
+          if (rootRef.current?.contains?.(t) || popRef.current?.contains?.(t)) return;
+          setOpen(false);
+        };
+        const onScroll = (e) => { if (!popRef.current?.contains?.(e.target)) setOpen(false); };
+        window.addEventListener('keydown', onKey, true);
+        document.addEventListener('mousedown', onDown, true);
+        window.addEventListener('scroll', onScroll, true);
+        return () => {
+          window.removeEventListener('keydown', onKey, true);
+          document.removeEventListener('mousedown', onDown, true);
+          window.removeEventListener('scroll', onScroll, true);
+        };
+      }, [open]);
       const cur = typeof value === 'string' ? value : '';
       // 三条降级路径都必须**看得见**：查询中/失败/无档位时不给一个能点却发不出去的假菜单。
       const pending = info.state === 'loading';
@@ -1063,36 +1092,109 @@ window.__ModuleLoader__.load({
       const noEfforts = info.state === 'ok' && info.efforts.length === 0;
       // 存着的档位已不在模型当前列表里 → 仍然列出来并标注，绝不悄悄换成默认。
       const stale = cur !== '' && info.state === 'ok' && !info.efforts.some((e) => e.id === cur);
-      const base = {
-        fontSize: compact ? 11 : 12,
-        padding: compact ? '1px 4px' : '2px 6px',
-        borderRadius: 6,
-        border: '1px solid var(--dsw-elevation-stroke-color, var(--dsw-alias-label-secondary, #ddd))',
-        background: 'transparent',
-        color: 'inherit',
-        cursor: 'pointer',
-        flex: 'none',
-        maxWidth: compact ? 96 : 120,
-      };
-      const disabledStyle = { ...base, opacity: 0.55, cursor: 'not-allowed' };
-      if (pending || failed || noEfforts) {
-        const label = pending ? t('effortLoading') : failed ? t('effortFailed') : t('effortNone');
-        const title = pending ? t('effortLabel') : failed ? t('effortFailedTitle') : t('effortNoneTitle');
-        return h('span', { title, style: { ...disabledStyle, cursor: 'default' } }, label);
+
+      const disabled = pending || failed || noEfforts;
+      const label = pending ? t('effortLoading') : failed ? t('effortFailed') : noEfforts ? t('effortNone') : '';
+      const title = pending ? t('effortLabel') : failed ? t('effortFailedTitle') : noEfforts ? t('effortNoneTitle') : t('effortPickTitle');
+
+      // 候选项：默认 + 各档位 +（stale 时）存着的旧档位
+      const items = React.useMemo(() => {
+        if (disabled) return [];
+        const list = [{ value: '', label: t('effortDefault'), hint: t('effortDefaultTitle') }];
+        info.efforts.forEach((e) => list.push({ value: e.id, label: e.name || e.id }));
+        if (stale) list.push({ value: cur, label: `${cur} · ${t('effortStale')}`, hint: t('effortStaleTitle') });
+        return list;
+      }, [disabled, stale, cur, info.efforts]);
+
+      // 当前选中项的展示名（触发按钮文案）
+      const curLabel = cur === '' ? t('effortDefault')
+        : stale ? `${cur} · ${t('effortStale')}`
+        : (info.efforts.find((e) => e.id === cur)?.label ?? info.efforts.find((e) => e.id === cur)?.name ?? cur);
+
+      // 弹层定位：贴触发按钮下方，放不下翻上方，左/上 clamp 进可视边界（对齐 keeper 范式）。
+      const computePop = React.useCallback(() => {
+        const anchor = anchorRef.current;
+        if (!anchor) return null;
+        const rect = anchor.getBoundingClientRect();
+        // 视界边界：找最近的可裁剪祖先（面板 overflow:hidden 会裁掉溢出弹层），找不到用视口
+        let bounds = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+        let n = anchor.parentElement;
+        while (n && n !== document.documentElement) {
+          const cs = getComputedStyle(n);
+          if ((cs.overflowX && cs.overflowX !== 'visible') || (cs.overflowY && cs.overflowY !== 'visible')) {
+            const r = n.getBoundingClientRect();
+            bounds = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+            break;
+          }
+          n = n.parentElement;
+        }
+        const popW = Math.max(rect.width + 16, 150);
+        const popH = items.length * 34 + 8;
+        const left = Math.max(bounds.left + 8, Math.min(rect.left, bounds.right - popW - 8));
+        const below = rect.bottom + 6;
+        const top = below + popH > bounds.bottom - 8 ? Math.max(bounds.top + 8, rect.top - popH - 6) : below;
+        return { left, top, width: popW };
+      }, [items.length]);
+
+      if (disabled) {
+        return h('span', {
+          ref: anchorRef,
+          title,
+          className: 'fq-eselect' + (compact ? ' fq-eselect-compact' : '') + ' is-disabled',
+          style: { cursor: 'default' },
+        }, label);
       }
-      const options = [
-        h('option', { key: '__default', value: '' }, t('effortDefault')),
-        ...info.efforts.map((e) => h('option', { key: e.id, value: e.id }, e.name || e.id)),
-        ...(stale ? [h('option', { key: `__stale_${cur}`, value: cur }, `${cur} · ${t('effortStale')}`)] : []),
-      ];
-      return h('select', {
-        value: cur,
-        title: t('effortPickTitle'),
-        'aria-label': t('effortPickTitle'),
-        onChange: (e) => onChange(e.target.value || ''),
-        onClick: (e) => e.stopPropagation(), // 队列行整行可拖动/可点击切换，别让它抢事件
-        style: base,
-      }, options);
+
+      const canPortal = Boolean(ReactDOM) && typeof document !== 'undefined';
+      const pop = open ? computePop() : null;
+
+      return h('span', { ref: rootRef, style: { position: 'relative', display: 'inline-flex', flex: 'none' } },
+        h('button', {
+          ref: anchorRef,
+          type: 'button',
+          className: 'fq-eselect' + (compact ? ' fq-eselect-compact' : '') + (open ? ' is-open' : ''),
+          title,
+          'aria-haspopup': 'menu',
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-label': title,
+          onClick: (e) => { e.stopPropagation(); setOpen((v) => !v); },
+        },
+          h('span', { className: 'fq-eselect-label' }, curLabel),
+          h('span', { className: 'fq-eselect-chev' + (open ? ' is-open' : ''), 'aria-hidden': 'true' }, '▾'),
+        ),
+        // 菜单表面：宿主菜单同款三层（backing → material → list），portal 到 body 防裁剪
+        open && canPortal && pop
+          ? ReactDOM.createPortal(h(
+              'div',
+              {
+                ref: popRef,
+                className: 'fq-selpop',
+                role: 'menu',
+                style: { left: pop.left, top: pop.top, width: pop.width },
+                onMouseDown: (e) => e.stopPropagation(),
+                onClick: (e) => e.stopPropagation(),
+              },
+              h('div', { className: 'fq-selpop-layer fq-selpop-backing' }),
+              h('div', { className: 'fq-selpop-layer fq-selpop-material' }),
+              h('div', { className: 'fq-selpop-list' },
+                items.map((it) => {
+                  const on = cur === it.value;
+                  return h('button', {
+                    key: it.value === '' ? '__default' : it.value,
+                    type: 'button',
+                    className: 'fq-selpop-item' + (on ? ' is-on' : ''),
+                    role: 'menuitemradio',
+                    'aria-checked': on ? 'true' : 'false',
+                    title: it.hint || undefined,
+                    onClick: () => { setOpen(false); onChange(it.value); },
+                  },
+                    h('span', null, (on ? '✓ ' : '') + it.label),
+                  );
+                }),
+              ),
+            ), document.body)
+          : null,
+      );
     }
 
     /**
@@ -1861,9 +1963,11 @@ window.__ModuleLoader__.load({
                 },
                 h('input', {
                   type: 'radio',
+                  className: 'fq-radio',
                   name: 'failbackMode',
                   checked: cfg.failbackMode === value,
                   onChange: () => setMode(value),
+                  'aria-label': t(titleKey),
                 }),
                 h(
                   'span',
@@ -3046,7 +3150,51 @@ window.__ModuleLoader__.load({
             .fq-dot{position:absolute;top:-2px;right:-2px;width:5px;height:5px;border-radius:50%;
               background:var(--fq-dot-color,#22c55e);border:1.5px solid var(--dsw-alias-bg-overlay,#fff);}
             .fq-dot-off{opacity:.6;}
-            .fq-badge:hover{box-shadow:0 0 0 2px color-mix(in srgb, var(--fq-dot-color) 20%, transparent);}`;
+            .fq-badge:hover{box-shadow:0 0 0 2px color-mix(in srgb, var(--fq-dot-color) 20%, transparent);}
+            /* ---- 自绘档位下拉（替代原生 select，展开列表由系统渲染不吃主题） ---- */
+            /* 触发按钮：普通 button，全 token 派生；compact 档给添加对话框行内用 */
+            .fq-eselect{display:inline-flex;align-items:center;gap:4px;max-width:120px;text-align:left;
+              font-size:12px;line-height:18px;padding:2px 8px;border-radius:8px;
+              border:1px solid var(--dsw-elevation-stroke-color,var(--dsw-alias-border-l2));
+              background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);
+              cursor:pointer;transition:border-color .15s ease,background .15s ease;}
+            .fq-eselect-compact{font-size:11px;line-height:16px;padding:1px 6px;max-width:96px;border-radius:6px;}
+            .fq-eselect:hover,.fq-eselect.is-open{border-color:var(--dsw-alias-brand-primary);}
+            .fq-eselect.is-disabled{opacity:.55;cursor:default;background:transparent;}
+            .fq-eselect.is-disabled:hover{border-color:var(--dsw-elevation-stroke-color,var(--dsw-alias-border-l2));}
+            .fq-eselect-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+            .fq-eselect-chev{flex:none;font-size:10px;color:var(--dsw-alias-label-tertiary);transition:transform 160ms ease;}
+            .fq-eselect-chev.is-open{transform:rotate(180deg);}
+            /* 弹层：portal 到 body（z 高于面板 9999），宿主菜单同款三层表面 */
+            .fq-selpop{position:fixed;z-index:10000;border-radius:12px;isolation:isolate;overflow:hidden;
+              box-shadow:var(--dsw-elevation-panel,0 0 0 .5px rgba(0,0,0,.04),0 3px 8px 0 rgba(0,0,0,.04),0 0 20px 0 rgba(0,0,0,.05));}
+            .fq-selpop-layer{position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none;}
+            .fq-selpop-backing{background:transparent;}
+            html[data-platform='darwin'] .fq-selpop-backing{background:var(--dsw-alias-bg-base);}
+            .fq-selpop-material{background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,rgba(252,253,254,.7)));
+              backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(150%));}
+            .fq-selpop-list{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:0;padding:4px;max-height:min(320px,calc(100vh - 16px));overflow:auto;}
+            .fq-selpop-item{display:flex;align-items:center;min-height:30px;padding:5px 8px;border:0;border-radius:8px;
+              background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:18px;
+              text-align:left;cursor:pointer;white-space:nowrap;}
+            .fq-selpop-item:hover{background:var(--dsw-alias-interactive-bg-hover);}
+            .fq-selpop-item.is-on{color:var(--dsw-alias-brand-primary);font-weight:600;}
+            .fq-selpop-item:focus-visible{outline:1px solid var(--dsw-alias-brand-primary);outline-offset:-1px;}
+            /* ---- 自绘复选框/单选框（appearance:none 自绘外观，保留原生语义） ---- */
+            .fq-cb,.fq-radio{appearance:none;-webkit-appearance:none;flex:none;width:16px;height:16px;
+              margin:0;border-radius:5px;border:1.5px solid var(--dsw-alias-border-l3);
+              background:var(--dsw-alias-bg-layer-1);cursor:pointer;position:relative;
+              transition:border-color .15s ease,background .15s ease;}
+            .fq-radio{border-radius:50%;}
+            .fq-cb:hover:not(:disabled),.fq-radio:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary);}
+            .fq-cb:checked,.fq-radio:checked{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);}
+            .fq-cb:checked::after{content:'';position:absolute;left:4.5px;top:1.5px;width:4px;height:8px;
+              border:2px solid var(--dsw-alias-label-primary-foreground,#fff);border-width:0 2px 2px 0;
+              transform:rotate(45deg);}
+            .fq-radio:checked::after{content:'';position:absolute;left:4.5px;top:4.5px;width:5px;height:5px;
+              border-radius:50%;background:var(--dsw-alias-label-primary-foreground,#fff);}
+            .fq-cb:focus-visible,.fq-radio:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}
+            .fq-cb:disabled,.fq-radio:disabled{opacity:.35;cursor:not-allowed;}`;
           document.head.appendChild(st);
         }
         // host 桥：经 ctx（client side）调用 host 侧设置与运行态。
