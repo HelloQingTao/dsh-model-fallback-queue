@@ -3154,14 +3154,15 @@ window.__ModuleLoader__.load({
             /* ---- 自绘档位下拉（替代原生 select，展开列表由系统渲染不吃主题） ---- */
             /* 触发按钮：普通 button，全 token 派生；compact 档给添加对话框行内用 */
             .fq-eselect{display:inline-flex;align-items:center;gap:4px;max-width:120px;text-align:left;
-              font-size:12px;line-height:18px;padding:2px 8px;border-radius:8px;
+              font-size:11px;line-height:16px;padding:1px 6px;border-radius:6px;
               border:1px solid var(--dsw-elevation-stroke-color,var(--dsw-alias-border-l2));
               background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);
               cursor:pointer;transition:border-color .15s ease,background .15s ease;}
             .fq-eselect-compact{font-size:11px;line-height:16px;padding:1px 6px;max-width:96px;border-radius:6px;}
-            .fq-eselect:hover,.fq-eselect.is-open{border-color:var(--dsw-alias-brand-primary);}
-            .fq-eselect.is-disabled{opacity:.55;cursor:default;background:transparent;}
-            .fq-eselect.is-disabled:hover{border-color:var(--dsw-elevation-stroke-color,var(--dsw-alias-border-l2));}
+            /* disabled 提示（无档位/查询中/失败）更像行内小徽标：无框无底、跟随 label-secondary */
+            .fq-eselect.is-disabled{font-size:10.5px;line-height:14px;padding:0;border:0;background:transparent;
+              color:var(--dsw-alias-label-secondary);opacity:.75;cursor:default;}
+            .fq-eselect.is-disabled:hover{border:0;}
             .fq-eselect-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
             .fq-eselect-chev{flex:none;font-size:10px;color:var(--dsw-alias-label-tertiary);transition:transform 160ms ease;}
             .fq-eselect-chev.is-open{transform:rotate(180deg);}
