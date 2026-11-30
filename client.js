@@ -566,6 +566,8 @@ window.__ModuleLoader__.load({
       // 点外部 / Esc 关闭
       React.useEffect(() => {
         const onDown = (e) => {
+          // 档位弹层 portal 在 body、不在对话框 DOM 内——点它不算「点外部」
+          if (e.target && e.target.closest && e.target.closest('.fq-selpop')) return;
           if (rootRef.current && !rootRef.current.contains(e.target)) onClose();
         };
         const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -3155,9 +3157,11 @@ window.__ModuleLoader__.load({
             /* 触发按钮：普通 button，全 token 派生；compact 档给添加对话框行内用 */
             .fq-eselect{display:inline-flex;align-items:center;gap:4px;max-width:120px;text-align:left;
               font-size:11px;line-height:16px;padding:1px 6px;border-radius:6px;
-              border:1px solid var(--dsw-elevation-stroke-color,var(--dsw-alias-border-l2));
-              background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);
-              cursor:pointer;transition:border-color .15s ease,background .15s ease;}
+              border:1px solid var(--dsw-alias-border-l2,var(--dsw-elevation-stroke-color));
+              background:transparent;color:var(--dsw-alias-label-secondary);
+              cursor:pointer;transition:border-color .15s ease,color .15s ease,background .15s ease;}
+            .fq-eselect:hover,.fq-eselect.is-open{border-color:var(--dsw-alias-brand-primary);
+              color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-interactive-bg-hover,transparent);}
             .fq-eselect-compact{font-size:11px;line-height:16px;padding:1px 6px;max-width:96px;border-radius:6px;}
             /* disabled 提示（无档位/查询中/失败）更像行内小徽标：无框无底、跟随 label-secondary */
             .fq-eselect.is-disabled{font-size:10.5px;line-height:14px;padding:0;border:0;background:transparent;
