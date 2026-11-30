@@ -961,7 +961,10 @@ window.__ModuleLoader__.load({
     // 插件不猜、不写死。查询不到的三种情况分开表达，绝不混成一个"默认"：
     //   查询中 → 「查档位…」；查询失败 → 「档位查询失败」；模型无档位 → 「无档位」（禁用）。
 
-    /** 档位查询结果缓存：`provider\0model` -> {state:'ok'|'fail', efforts, defaultEffort} */
+    /** 档位查询结果缓存：`provider\0model` -> { at, data:{state,efforts,defaultEffort} }。
+     *  带 5min TTL：与 host 侧 effortsCache 对齐，避免页面长开时档位列表永不更新；
+     *  下拉点开时还会强制刷新一次（见 EffortSelect），所以用户看到的总是最新档位。 */
+    const EFFORT_TTL_MS = 5 * 60_000;
     const effortCache = new Map();
     /** 同一模型的并发查询只发一次（添加对话框一开会勾很多行）。 */
     const effortInflight = new Map();
@@ -973,12 +976,12 @@ window.__ModuleLoader__.load({
      * @param {string} model
      * @returns {Promise<{state:'ok'|'fail', efforts:Array<{id:string,name:string}>, defaultEffort:string|null}>}
      */
-    function fetchEfforts(host, provider, model) {
+    function fetchEfforts(host, provider, model, force = false) {
       const key = `${provider}\u0000${model}`;
       const hit = effortCache.get(key);
-      if (hit) return Promise.resolve(hit);
+      if (!force && hit && Date.now() - hit.at < EFFORT_TTL_MS) return Promise.resolve(hit.data);
       const running = effortInflight.get(key);
-      if (running) return running;
+      if (!force && running) return running;
       const p = (async () => {
         let out;
         try {
@@ -995,7 +998,7 @@ window.__ModuleLoader__.load({
         }
         // 只缓存成功结果：一次查询失败不该把下拉永久钉在"查询失败"上，
         // 下次展开还会重试（网络/目录刚启动时查不到是常态）。
-        if (out.state === 'ok') effortCache.set(key, out);
+        if (out.state === 'ok') effortCache.set(key, { at: Date.now(), data: out });
         return out;
       })();
       effortInflight.set(key, p);
@@ -1028,20 +1031,29 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(() => {
         const key = `${provider}\u0000${model}`;
         const hit = effortCache.get(key);
-        return hit || { state: 'loading', efforts: [], defaultEffort: null };
+        return (hit && Date.now() - hit.at < EFFORT_TTL_MS)
+          ? hit.data
+          : { state: 'loading', efforts: [], defaultEffort: null };
       });
       React.useEffect(() => {
         let alive = true;
         const key = `${provider}\u0000${model}`;
         const hit = effortCache.get(key);
-        if (hit) { setState(hit); return () => { alive = false; }; }
+        if (hit && Date.now() - hit.at < EFFORT_TTL_MS) { setState(hit.data); return () => { alive = false; }; }
         setState({ state: 'loading', efforts: [], defaultEffort: null });
         fetchEfforts(host, provider, model).then((r) => {
           if (alive) setState(r);
         });
         return () => { alive = false; };
       }, [host, provider, model]);
-      return state;
+      // 强制刷新：下拉点开时调用，保证看到的是目标模型**此刻**的档位；
+      // 刷新失败保留旧列表（不把下拉打成"查询失败"），静默等下次。
+      const refresh = React.useCallback(() => {
+        fetchEfforts(host, provider, model, true).then((r) => {
+          if (r && r.state === 'ok') setState(r);
+        }).catch(() => {});
+      }, [host, provider, model]);
+      return { ...state, refresh };
     }
 
     /**
@@ -1066,6 +1078,8 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null);
       const anchorRef = React.useRef(null);
       const popRef = React.useRef(null);
+      const itemRefs = React.useRef([]);
+      const [activeIdx, setActiveIdx] = React.useState(0);
       // Esc / 点外部（含 portal 弹层外的任何区域）/ 滚动时收起；关闭后焦点归位触发按钮
       React.useEffect(() => {
         if (!open) return undefined;
@@ -1108,10 +1122,22 @@ window.__ModuleLoader__.load({
         return list;
       }, [disabled, stale, cur, info.efforts]);
 
-      // 当前选中项的展示名（触发按钮文案）
+      // 当前选中项的展示名（触发按钮文案）——复用 effortName，别在这里重复一遍解析逻辑
       const curLabel = cur === '' ? t('effortDefault')
         : stale ? `${cur} · ${t('effortStale')}`
-        : (info.efforts.find((e) => e.id === cur)?.label ?? info.efforts.find((e) => e.id === cur)?.name ?? cur);
+        : effortName(info.efforts, cur);
+
+      // 点开下拉时强制刷新该模型**此刻**的档位（不做定时轮询，用户不看就不查）
+      React.useEffect(() => { if (open && info.state !== 'loading') info.refresh?.(); }, [open]);
+      // 打开时把键盘焦点放到当前选中项，方向键即可上下挑
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const idx = Math.max(0, items.findIndex((it) => it.value === cur));
+        setActiveIdx(idx);
+        const timer = setTimeout(() => itemRefs.current[idx]?.focus?.(), 0);
+        return () => clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [open]);
 
       // 弹层定位：贴触发按钮下方，放不下翻上方，左/上 clamp 进可视边界（对齐 keeper 范式）。
       const computePop = React.useCallback(() => {
@@ -1131,7 +1157,9 @@ window.__ModuleLoader__.load({
           n = n.parentElement;
         }
         const popW = Math.max(rect.width + 16, 150);
-        const popH = items.length * 34 + 8;
+        // 每项实际 30px（.fq-selpop-item min-height:30px），且列表有 max-height:320px 上限，
+        // 估算必须一起夹住，否则档位很多时会误判"下面放不下"提前翻到上面。
+        const popH = Math.min(items.length * 30 + 8, 320);
         const left = Math.max(bounds.left + 8, Math.min(rect.left, bounds.right - popW - 8));
         const below = rect.bottom + 6;
         const top = below + popH > bounds.bottom - 8 ? Math.max(bounds.top + 8, rect.top - popH - 6) : below;
@@ -1148,7 +1176,31 @@ window.__ModuleLoader__.load({
       }
 
       const canPortal = Boolean(ReactDOM) && typeof document !== 'undefined';
+      // 兜底：万一拿不到 react-dom（Web 端基本不可能），退回原生 select——功能不丢，
+      // 只是那一处展开列表不吃主题。注释承诺的降级必须真的有实现。
+      if (!canPortal) {
+        return h('select', {
+          value: cur,
+          title: t('effortPickTitle'),
+          'aria-label': t('effortPickTitle'),
+          className: 'fq-eselect' + (compact ? ' fq-eselect-compact' : ''),
+          onChange: (e) => onChange(e.target.value || ''),
+          onClick: (e) => e.stopPropagation(),
+          style: { maxWidth: compact ? 96 : 120, flex: 'none' },
+        }, items.map((it) => h('option', { key: it.value, value: it.value }, it.label)));
+      }
       const pop = open ? computePop() : null;
+      // 方向键/Home/End 在菜单内移动焦点（原生 select 白送的能力，自绘要自己补）
+      const onMenuKeyDown = (e) => {
+        const n = items.length;
+        if (n === 0) return;
+        const moveTo = (i) => { e.preventDefault(); setActiveIdx(i); itemRefs.current[i]?.focus?.(); };
+        if (e.key === 'ArrowDown') return moveTo((activeIdx + 1) % n);
+        if (e.key === 'ArrowUp') return moveTo((activeIdx - 1 + n) % n);
+        if (e.key === 'Home') return moveTo(0);
+        if (e.key === 'End') return moveTo(n - 1);
+      };
+      const selectItem = (v) => { setOpen(false); onChange(v); anchorRef.current?.focus?.(); };
 
       return h('span', { ref: rootRef, style: { position: 'relative', display: 'inline-flex', flex: 'none' } },
         h('button', {
@@ -1160,12 +1212,15 @@ window.__ModuleLoader__.load({
           'aria-expanded': open ? 'true' : 'false',
           'aria-label': title,
           onClick: (e) => { e.stopPropagation(); setOpen((v) => !v); },
+          onKeyDown: (e) => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); setOpen(true); }
+          },
         },
           h('span', { className: 'fq-eselect-label' }, curLabel),
           h('span', { className: 'fq-eselect-chev' + (open ? ' is-open' : ''), 'aria-hidden': 'true' }, '▾'),
         ),
         // 菜单表面：宿主菜单同款三层（backing → material → list），portal 到 body 防裁剪
-        open && canPortal && pop
+        open && pop
           ? ReactDOM.createPortal(h(
               'div',
               {
@@ -1175,20 +1230,24 @@ window.__ModuleLoader__.load({
                 style: { left: pop.left, top: pop.top, width: pop.width },
                 onMouseDown: (e) => e.stopPropagation(),
                 onClick: (e) => e.stopPropagation(),
+                onKeyDown: onMenuKeyDown,
               },
               h('div', { className: 'fq-selpop-layer fq-selpop-backing' }),
               h('div', { className: 'fq-selpop-layer fq-selpop-material' }),
               h('div', { className: 'fq-selpop-list' },
-                items.map((it) => {
+                items.map((it, idx) => {
                   const on = cur === it.value;
                   return h('button', {
                     key: it.value === '' ? '__default' : it.value,
+                    ref: (el) => { itemRefs.current[idx] = el; },
                     type: 'button',
+                    tabIndex: -1,
                     className: 'fq-selpop-item' + (on ? ' is-on' : ''),
                     role: 'menuitemradio',
                     'aria-checked': on ? 'true' : 'false',
                     title: it.hint || undefined,
-                    onClick: () => { setOpen(false); onChange(it.value); },
+                    onFocus: () => setActiveIdx(idx),
+                    onClick: () => selectItem(it.value),
                   },
                     h('span', null, (on ? '✓ ' : '') + it.label),
                   );

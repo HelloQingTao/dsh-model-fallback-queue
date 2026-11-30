@@ -2770,14 +2770,15 @@ export function apply(ctx, pluginConfig = {}) {
       };
       markRequest('sent');
       let sub;
+      let subOpts = null;              // 兜底重试用：需要原样改 options 后重新派发
+      let effortFallbackTried = false; // 每条路由只重试一次，防死循环
       try {
-        // 档位兜底：条目声明了档位时才去查目标模型的真实 efforts（未声明则零成本跳过）。
-        // 查到了 → 派发时按"目标当前是否提供该档位"决定用它还是回退默认档；
-        // 查不到 → routeEffort 信任条目声明。
+        // 档位预热：条目声明了档位时，后台查一次目标模型的真实 efforts 填充缓存，
+        // **不阻塞派发**（查不到就用条目声明；真不支持时靠下面的"拒绝后去档重试"兜底）。
         if (route && typeof route.reasoningEffort === 'string' && route.reasoningEffort) {
-          await loadEfforts(route);
+          void loadEfforts(route);
         }
-        const subOpts = subCallOptions(options, route);
+        subOpts = subCallOptions(options, route);
         internalStreamOptions.add(subOpts);
         sub = llm.stream(subOpts);
       } catch (e) {
@@ -2831,6 +2832,31 @@ export function apply(ctx, pluginConfig = {}) {
             // 本地退避重试 5 次，每次重试又把整链重新扫一遍（放大链长 × 6 倍）。
             lastFailure = withRetryHint(chunk);
             const f = lastFailure.reason?.failure || {};
+            // 降档重试：目标模型不接受这个推理档位（能力型拒绝，非模型挂了）。
+            // 与其在派发前猜"它支不支持"（还要等查询、查不到就赌），不如直接用声明的档位发；
+            // 真被拒了就去掉档位、同一路由立刻重发一次，并把结果negative-cache 起来。
+            const capabilityReject = CAPABILITY_CODES.has(f.code) && subOpts
+              && subOpts.reasoningEffort !== undefined;
+            if (capabilityReject && !effortFallbackTried) {
+              effortFallbackTried = true;
+              if (route) {
+                effortsCache.set(`${route.provider}\u0000${route.model}`, { at: Date.now(), efforts: new Set() });
+              }
+              delete subOpts.reasoningEffort;
+              lastFailure = null;
+              try { if (it && typeof it.return === 'function') void it.return(); } catch (_) { /* noop */ }
+              try {
+                internalStreamOptions.add(subOpts);
+                sub = llm.stream(subOpts);
+                it = sub[Symbol.asyncIterator]();
+              } catch (e) {
+                lastError = e;
+                router.recordFailure(route, e?.code || 'UNKNOWN', e?.message, null, e?.status);
+                markRequest('fail', e?.code || 'UNKNOWN');
+                break;
+              }
+              continue; // 同一条路由、去掉档位重来；不记失败、不切路线
+            }
             router.recordFailure(route, f.code || 'UNKNOWN', f.message, f.providerRetryAfterMs, f.status);
             markRequest('fail', f.code || 'UNKNOWN');
             break; // 还没出内容 → 换下一条

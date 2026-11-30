@@ -66,6 +66,8 @@ const BEHAVIOURS = {
   partial: { kind: 'partial' },
   // 能力不匹配：模型不支持调用方要求的推理档位（宿主本地就会拒绝）。
   capbad: { kind: 'error', code: 'UNSUPPORTED_REASONING_EFFORT', message: 'does not support reasoning effort "balanced"' },
+  // 只拒绝「带了档位」的请求：不带档位就正常作答。用来验证「拒绝后去档重试」。
+  capfit: { kind: 'capability-fit' },
   // 方案 A P0：复现 2026-11-08 真机的网关闸门。上游限流 1 次后 bili 全局 hold，
   // 报错把恢复时刻写在**报文文本**里（适配层不会翻译成 providerRetryAfterMs）。
   // holdMs 在每次请求时动态算，固定时刻会过期，过期后断言就测不到东西了。
@@ -81,8 +83,13 @@ function makeStream({ provider, model, maxTokens, messages, reasoningEffort, sig
       ? { kind: 'error', code: 'INVALID_REQUEST', message: `max_tokens must be >= ${b.min}`, status: 400 }
       : { kind: 'content' };
   }
-  if (b.kind === 'throttle-hold') {
-    const until = new Date(Date.now() + b.holdMs).toISOString();
+  if (b.kind === 'capability-fit') {
+    // 带了推理档位 → 宿主本地拒（UNSUPPORTED_REASONING_EFFORT）；不带 → 正常作答
+    b = (typeof reasoningEffort === 'string' && reasoningEffort)
+      ? { kind: 'error', code: 'UNSUPPORTED_REASONING_EFFORT', message: `model does not support reasoning effort "${reasoningEffort}"` }
+      : { kind: 'content' };
+  }
+  if (b.kind === 'throttle-hold') {    const until = new Date(Date.now() + b.holdMs).toISOString();
     b = {
       kind: 'error',
       code: 'RATE_LIMIT',
@@ -1085,6 +1092,52 @@ ok('index.js 可被真实 import', typeof mod.apply === 'function');
     ok('wl：换路由后 maxTokens 不继承（否则 z.ai 400 code 1210）', xllm.reqs[1]?.maxTokens === undefined, `maxTokens=${xllm.reqs[1]?.maxTokens}`);
     ok('wl：换路由后 reasoningEffort 不继承', xllm.reqs[1]?.reasoningEffort === undefined, `effort=${xllm.reqs[1]?.reasoningEffort}`);
 
+  }
+}
+
+// ============ 场景 H-1.5：能力型拒绝 → 同一路由去档重试一次（2026-11-30）============
+// 用户思路：档位直接用队列条目的声明值，不在派发前查询（省掉白等的 3s）；
+// 真被模型拒（UNSUPPORTED_REASONING_EFFORT，能力型、非模型挂了）→ 去掉档位、
+// 在原地同一条路由立刻重发一次，并把「该模型无档位」负缓存，避免每条请求都白撞。
+{
+  const cllm = makeLlm();
+  const { ctx, hooks } = makeCtx({ enabled: true, pingIntervalMs: 0 }, cllm);
+  mod.apply(ctx, { enabled: true });
+  await new Promise((r) => setTimeout(r, 80));
+  const svc = ctx.__service;
+  if (svc && hooks['llm/stream']) {
+    const collect = async (options) => {
+      const it = hooks['llm/stream'](options, () => cllm.stream(options));
+      const arr = [];
+      for await (const c of it) arr.push(c);
+      return arr;
+    };
+    // P1=p/auth（AUTH 失败）→ 队列 p/capfit（声明 max 档，带档位必被拒）
+    await svc.setQueue([{ provider: 'p', model: 'capfit', reasoningEffort: 'max' }]);
+    cllm.calls.length = 0; cllm.reqs.length = 0;
+    const out = await collect({
+      sessionId: 'sess-cap',
+      provider: 'p', model: 'auth',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    });
+    ok('capfit：带档位被拒 → 在同一条路由上去档重发',
+      cllm.calls.join(',') === 'p/auth,p/capfit,p/capfit', cllm.calls.join(','));
+    ok('capfit：首次带声明档位、重发时档位已去掉',
+      cllm.reqs[1]?.reasoningEffort === 'max' && cllm.reqs[2]?.reasoningEffort === undefined,
+      `first=${cllm.reqs[1]?.reasoningEffort} retry=${cllm.reqs[2]?.reasoningEffort}`);
+    ok('capfit：重试成功后正常收尾（没被当失败跳路由）',
+      out.some((c) => c?.type === 'finish' && c?.reason?.kind === 'stop') && !out.some((c) => c?.reason?.kind === 'error'),
+      JSON.stringify(out.map((c) => c?.reason?.kind || c?.type)));
+    // 第二次派发：负缓存生效 → 一开始就不带档位，不再白撞一次
+    cllm.calls.length = 0; cllm.reqs.length = 0;
+    await collect({
+      sessionId: 'sess-cap',
+      provider: 'p', model: 'auth',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi again' }] }],
+    });
+    ok('capfit：负缓存后第二次直达不带档位（只发一次）',
+      cllm.calls.join(',') === 'p/capfit' && cllm.reqs[0]?.reasoningEffort === undefined,
+      `${cllm.calls.join(',')} effort=${cllm.reqs[0]?.reasoningEffort}`);
   }
 }
 
