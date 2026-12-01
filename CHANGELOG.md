@@ -2,27 +2,37 @@
 
 本项目更新日志按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.3.9] - 2026-12-01
 
 ### Added
 
-- **Per-route reasoning effort** — every fallback route can now declare its own reasoning effort (e.g. `low` / `high` / `max`), picked when adding a model or changed later in the settings queue rows. The session chip panel shows the effective effort for every row: a solid badge for a value you picked, a dashed `default · <id>` badge when the route is unconfigured (the model falls back to its own default), and a `no efforts` badge for models that declare no reasoning capabilities at all. Leave it on "Default" to keep the previous behavior exactly.
-- New read-only remote method `modelEfforts(provider, model)` exposing the efforts an adapter declares (`{ok, efforts:[{id,name,description?}], defaultEffort, supported}`), used by both effort dropdowns.
+- **Per-route reasoning effort** — each fallback route can now declare its own reasoning effort, picked when adding a model or changed later from the settings queue rows. The session chip panel shows a badge on every row: solid for an effort you picked, a dashed `Default · <id>` for an unconfigured route (the model's own default applies), and `No efforts` for models without reasoning support. Leaving it on "Default" keeps the previous behavior exactly.
+- **Live effort list** — the effort dropdown fetches the target model's current options every time it opens, so newly added or renamed efforts appear immediately.
 
 ### Fixed
 
-- **User-picked effort silently dropped on failover** — `buildFallbackChain` slimmed each route down to `{provider, model}`, so a route's declared effort never reached dispatch; switching to that route always ran on the model's default effort.
-- **Fallback dispatch no longer inherits P1's effort** — switching routes used to send the previous model's effort, which the host rejects with `UNSUPPORTED_REASONING_EFFORT` before any provider I/O.
+- **Picked effort lost on switch** — an effort chosen for a fallback route was dropped when the queue switched to it, so that route always ran on the model's default.
+- **Previous model's effort carried over** — switching used to send the previous model's effort, which the target could reject outright, making a working model look skipped.
+
+### Improved
+
+- **Effort dropdown** — follows the current theme in both light and dark mode, supports arrow keys, Home/End and Esc, and returns focus to the button after picking.
+- **Unsupported effort no longer fails a route** — if the target model does not offer the configured effort, the request is retried without it instead of failing, and later attempts go straight to the default.
 
 ### 新增
 
-- **每条路由独立推理档位** — 后备队列的每一条都可以声明自己的推理档位（`low` / `high` / `max` 等）：添加模型时可选，设置页队列行可随时改。会话芯片面板**每一行**都显示实际生效的档位——自己选的显示为实心胶囊；没配置的显示虚线 `默认·<id>`（表示切过去时用模型自己的默认档）；完全没有推理能力的模型显示「无档位」。留在「默认」则行为与改动前完全一致。
-- 新增只读远程方法 `modelEfforts(provider, model)`，透出适配器声明的档位（`{ok, efforts:[{id,name,description?}], defaultEffort, supported}`），两个档位下拉共用。
+- **每条路由独立推理档位** — 后备队列的每一条都可以单独设置推理档位：添加模型时可选，设置页队列行随时可改。会话芯片面板每一行都显示档位——自己选的显示为实心徽标；没配置的显示虚线「Default · <id>」（切过去时用模型自己的默认档）；不支持推理的模型显示「No efforts」。留在「Default」则行为与改动前完全一致。
+- **档位列表实时** — 每次打开档位下拉都会重新获取目标模型当前支持的档位，新增或改名的档位立刻可见。
 
 ### 修复
 
-- **故障转移时用户选的档位被静默丢弃** — `buildFallbackChain` 把每条路由瘦身成 `{provider, model}`，导致条目上声明的档位到不了派发层；切到该路由时永远走模型默认档。
-- **换路由不再沿用 P1 的档位** — 以前会把上一台模型的档位发给目标模型，宿主的 `resolveCallWithInfo` 会在发出请求前直接以 `UNSUPPORTED_REASONING_EFFORT` 拒绝。
+- **切换时档位被丢弃** — 为某条后备路由选的档位在切过去时被丢掉，该路由总是走模型默认档。
+- **沿用上一模型的档位** — 换路时会发出上一台模型的档位，目标模型可能直接拒绝，看起来像「好好的模型被跳过」。
+
+### 优化
+
+- **档位下拉** — 深浅主题下都跟随当前主题；支持方向键、Home/End 与 Esc，选完自动回到按钮。
+- **配了不支持的档位不再白失败一次** — 目标模型不提供该档位时自动去掉档位重发，之后直接走默认档。
 
 ## [0.3.8] - 2026-11-25
 

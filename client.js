@@ -179,18 +179,18 @@ window.__ModuleLoader__.load({
         // 「默认」= 不指定，切换到这条路由时让目标模型走它自己声明的默认档。
         // 不写死任何档位名（'high'/'max' 都是厂商声明出来的），文案一律中性。
         effortLabel: '档位',
-        effortDefault: '默认',
+        effortDefault: 'Default',
         effortDefaultTitle: '不指定档位：切到这条模型时用它自己的默认档',
         effortLoading: '查档位…',
         effortFailed: '档位查询失败',
         effortFailedTitle: '没能从适配器读到这条模型的档位；保存的是「默认」（不指定）',
-        effortNone: '无档位',
+        effortNone: 'No efforts',
         effortNoneTitle: '这条模型没有声明推理档位，发不出档位参数',
         effortStale: '已不在列表',
         effortStaleTitle: '存着的档位已不在该模型当前的档位列表里；派发时会自动回退成它的默认档',
         // 会话面板：没显式配置、但模型自带默认档时的写法（虚线边框，区别于用户手选的实心）。
         // 前面加「默认·」是为了让用户一眼分清"这是我选的"还是"模型自己会用的"。
-        effortAuto: '默认·{id}',
+        effortAuto: 'Default · {id}',
         effortAutoTitle: '未指定档位：切到这条模型时用它自己的默认档 {id}',
         effortHint: '档位只作用于这一条路由：切换到这里时按所选档位发请求，「默认」= 不指定、用模型自己的默认档。',
         effortColumn: '档位',
@@ -391,7 +391,7 @@ window.__ModuleLoader__.load({
         effortStaleTitle: 'The stored effort is no longer offered by this model; dispatch falls back to its default effort',
         // Shown when nothing is configured but the model declares its own default effort
         // (dashed border distinguishes it from a user-picked value).
-        effortAuto: 'default · {id}',
+        effortAuto: 'Default · {id}',
         effortAutoTitle: 'Unspecified: this route uses the model\'s own default effort {id}',
         effortHint: 'Effort applies per route: switching to this route sends the selected effort. "Default" = unspecified, use the model\'s own default.',
         effortColumn: 'Effort',
