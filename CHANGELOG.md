@@ -2,6 +2,18 @@
 
 本项目更新日志按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.10] - 2026-12-04
+
+### Fixed
+
+- **Crash with virtual/aggregate models** — sending a message with a virtual/aggregate-style model provided by some third-party provider plugins could crash the host process and force a restart.
+- **Usage badge stuck on "waiting for first request"** — a successful request with a virtual/aggregate-style model sometimes left the badge showing "waiting for first request" instead of the actual provider used.
+
+### 修复
+
+- **虚拟/聚合模型导致崩溃** — 与部分第三方渠道插件同时使用时，选择其虚拟/聚合类模型发消息可能导致宿主进程崩溃、只能强制重启。
+- **用量徽标卡在「待首次请求」** — 虚拟/聚合类模型请求成功后，徽标有时仍停在「待首次请求」，不显示实际所走渠道。
+
 ## [0.3.9] - 2026-12-01
 
 ### Added
