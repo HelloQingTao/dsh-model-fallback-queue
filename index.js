@@ -1349,6 +1349,7 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import s from '@deepseek-ai/schemastery';
 // 队列顺序的独立持久化（不放 settings，避免每次写盘触发整页主题重算）。
 import { readQueueState, writeQueueState, normalizeQueue, statePath } from './state.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 // 与 @deepseek-ai/dsh-typert-protocol 内部常量同值（该包 0.2.1-rc.2 起不再导出
 // ./remote-methods 子路径，但协议本身仍是这个字符串键 + {version:1, methods:[...]} 结构，
@@ -2682,6 +2683,11 @@ export function apply(ctx, pluginConfig = {}) {
     return Number.isFinite(v) && v > 0 ? v : 0;
   }
 
+  // issue #7：finish 已下发给客户端后，继续把上游子流驱到 done 的上限（毫秒）。
+  // 这段只为让适配器在 `yield finish` 之后的收尾逻辑（如 providers-hub 写
+  // activeProviderByModel）有机会执行；finish 早就交付了，超时就放弃，绝不再拖住会话。
+  const FINISH_DRAIN_MS = 3000;
+
   /**
    * 带静默超时的 async iterator 单步读取。
    * ms<=0 时退化为普通 next()（0=关闭）。超时返回 { __timeout: true }，不 cancel
@@ -2699,8 +2705,79 @@ export function apply(ctx, pluginConfig = {}) {
     });
   }
 
+  /**
+   * issue #7：把上游子流继续驱动到 done，丢弃 finish 之后的所有帧（不再下发客户端）。
+   * 目的：异步生成器只有在被继续 next() 时才会恢复执行 `yield finish` 之后的行，
+   * 适配器的收尾/记账（如 providers-hub 的 activeProviderByModel 写入）才跑得到。
+   * 只 `it.return()` 不行——那会直接跳进 finally、跳过 return 之前的收尾。
+   * 全程 best-effort：超时/异常都吞掉，finish 已交付，这里失败不影响客户端结果。
+   */
+  async function drainSubStreamToDone(iterator) {
+    if (!iterator || typeof iterator.next !== 'function') return;
+    const startedAt = Date.now();
+    let reachedDone = false;
+    try {
+      while (true) {
+        const remain = FINISH_DRAIN_MS - (Date.now() - startedAt);
+        if (remain <= 0) break;
+        const step = await nextStepWithTimeout(iterator, remain);
+        if (step.done) { reachedDone = true; break; }
+        if (step.__timeout || step.__error) break;
+        // 丢弃多余帧（usage 等），不下发
+      }
+    } catch { /* ignore */ }
+    // 没走到 done（超时/异常）时补一次 return，让上游 finally/清理有机会执行；
+    // 已经 done 的迭代器再 return() 也无害。
+    if (!reachedDone) {
+      try {
+        const r = iterator.return?.();
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+      } catch { /* ignore */ }
+    }
+    return reachedDone;
+  }
+
+  /**
+   * issue #4 收尾②：适配器中断。正常清理照常 await，但最多等 300ms——有些适配器
+   * 的 interrupt() 自己就永不 settle，无上限 await 会变成第二个卡死点；限时赛跑两头兼顾。
+   */
+  async function interruptSubStream(sub) {
+    if (!sub || typeof sub.interrupt !== 'function') return;
+    try {
+      const p = Promise.resolve().then(() => sub.interrupt());
+      let timer = null;
+      const cap = new Promise((resolve) => {
+        timer = setTimeout(resolve, 300);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      try {
+        await Promise.race([p, cap]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch { /* ignore */ }
+  }
+
   // 内部子请求的 options 对象集合：llm/stream 监听器看到它们直接放行，避免递归包裹。
+  // ⚠️ 仅靠对象身份不够：虚拟渠道适配器（如 providers-hub 的 aggregate/*、jet-hub-auto/*）
+  // 会用 {...options} 展开出新对象再重入公共入口 ctx.llm.stream，此时 WeakSet.has 恒为假
+  // → 与本插件无界互递归（issue #6，单请求可进监听器上千次直至 host OOM）。
+  // 因此再叠一层 AsyncLocalStorage：异步上下文跟随调用链，不受对象被重建影响。
   const internalStreamOptions = new WeakSet();
+  const reentryStore = new AsyncLocalStorage();
+
+  // 把 runFallbackChain 的迭代放进 reentryStore 上下文执行。必须逐步绑定
+  // next/return/throw —— 异步生成器的函数体在 next() 时才执行，只包创建会丢上下文
+  // （实测：只包创建仍是 1402 次，见 issue #6）。
+  function runFallbackChainInContext(options) {
+    const iterator = reentryStore.run(true, () => runFallbackChain(options)[Symbol.asyncIterator]());
+    const bound = {
+      next: (...a) => reentryStore.run(true, () => iterator.next(...a)),
+    };
+    if (iterator.return !== undefined) bound.return = (v) => reentryStore.run(true, () => iterator.return(v));
+    if (iterator.throw !== undefined) bound.throw = (e) => reentryStore.run(true, () => iterator.throw(e));
+    return { [Symbol.asyncIterator]: () => bound };
+  }
 
   async function* runFallbackChain(options) {
     const sessionId = options?.sessionId ?? null;
@@ -2871,6 +2948,12 @@ export function apply(ctx, pluginConfig = {}) {
               router.setCursor(sessionId, routeIdx);
               markRequest('ok');
             }
+            // issue #7：finish 只是发给客户端的终态，不等于上游子流结束。适配器可能在
+            // `yield finish` 之后才做收尾/记账（providers-hub aggregate 即如此）。这里继续把
+            // 子流驱到 done（多余帧丢弃、不再下发），让它的收尾逻辑执行；否则直接 return 会
+            // 把生成器悬停在 finish 处，收尾永不执行 → 用量徽标卡「待首次请求」。
+            const reachedDone = await drainSubStreamToDone(it);
+            if (!reachedDone) await interruptSubStream(sub); // 卡在 finish 之后迟迟不结束：强制中断，释放连接
             return;
           }
         }
@@ -2897,23 +2980,8 @@ export function apply(ctx, pluginConfig = {}) {
             const r = it?.return?.();
             if (r && typeof r.catch === 'function') r.catch(() => {});
           } catch { /* ignore */ }
-          // issue #4 收尾②：适配器中断。正常清理照常 await，但最多等 300ms——有些适配器
-          // 的 interrupt() 自己就永不 settle，无上限 await 会变成第二个卡死点；限时赛跑两头兼顾。
-          if (typeof sub?.interrupt === 'function') {
-            try {
-              const p = Promise.resolve().then(() => sub.interrupt());
-              let timer = null;
-              const cap = new Promise((resolve) => {
-                timer = setTimeout(resolve, 300);
-                if (timer && typeof timer.unref === 'function') timer.unref();
-              });
-              try {
-                await Promise.race([p, cap]);
-              } finally {
-                if (timer) clearTimeout(timer);
-              }
-            } catch { /* ignore */ }
-          }
+          // issue #4 收尾②：适配器中断（限时 300ms，见 interruptSubStream）。
+          await interruptSubStream(sub);
         }
       }
       if (yieldedVisible) {
@@ -2944,6 +3012,9 @@ export function apply(ctx, pluginConfig = {}) {
   // 探测 / 内部子请求没有 sessionId（或已被 internalStreamOptions 标记）→ 直接 next()。
   ctx.effect(() => ctx.on('llm/stream', (options, next) => {
     try {
+      // issue #6：已经在本插件的故障转移链异步上下文里（含虚拟渠道 {...options} 展开后的重入）
+      // → 直接放行，交给我们自己那条链处理，避免与本插件无界互递归。
+      if (reentryStore.getStore() === true) return next();
       if (!config.enabled) return next();
       if (!(config.queue && config.queue.length)) return next();
       if (!options || typeof options !== 'object') return next();
@@ -2959,7 +3030,7 @@ export function apply(ctx, pluginConfig = {}) {
       if (options.provider && options.model) {
         router.noteSessionEffort(sessionId, options.provider, options.model, options.reasoningEffort);
       }
-      return runFallbackChain(options);
+      return runFallbackChainInContext(options);
     } catch (e) {
       ctx.logger?.warn?.('[fallback-queue] llm/stream wrap failed: %s', e?.message);
       return next();
