@@ -8,6 +8,7 @@
     "test": "node scripts/verify-health-colors.mjs && node scripts/test-queue-order.mjs && node scripts/test-route-adaptation.mjs && node scripts/test-reasoning-effort.mjs && node scripts/verify-execution.mjs",
     "test:src": "node scripts/verify-health-colors.mjs && node scripts/test-queue-order.mjs && node scripts/test-route-adaptation.mjs && node scripts/test-reasoning-effort.mjs",
     "test:e2e": "node scripts/verify-execution.mjs",
+    "test:e2e:real": "node scripts/e2e-real-host-issue6-7.mjs",
     "prepare:test": "node scripts/prepare-test-deps.mjs"
   },
   "exports": {
