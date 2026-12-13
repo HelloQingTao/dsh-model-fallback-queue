@@ -2938,8 +2938,6 @@ export function apply(ctx, pluginConfig = {}) {
             markRequest('fail', f.code || 'UNKNOWN');
             break; // 还没出内容 → 换下一条
           }
-          if (!isFinish && chunk?.type && chunk.type !== 'usage') yieldedVisible = true;
-          yield chunk;
           if (isFinish) {
             finished = true;
             if (!failedFinish) {
@@ -2948,14 +2946,16 @@ export function apply(ctx, pluginConfig = {}) {
               router.setCursor(sessionId, routeIdx);
               markRequest('ok');
             }
-            // issue #7：finish 只是发给客户端的终态，不等于上游子流结束。适配器可能在
-            // `yield finish` 之后才做收尾/记账（providers-hub aggregate 即如此）。这里继续把
-            // 子流驱到 done（多余帧丢弃、不再下发），让它的收尾逻辑执行；否则直接 return 会
-            // 把生成器悬停在 finish 处，收尾永不执行 → 用量徽标卡「待首次请求」。
+            // issue #7 加固：先把上游子流驱到 done、等它在 finish 之后的收尾/记账真正做完，
+            // 再交出 finish。这样即使外层还有中间件「拿到 finish 就 break（不再 next）」，
+            // 收尾也一定已执行；不会像旧实现（先 yield finish 再 drain）那样被静默截断。
             const reachedDone = await drainSubStreamToDone(it);
             if (!reachedDone) await interruptSubStream(sub); // 卡在 finish 之后迟迟不结束：强制中断，释放连接
+            yield chunk;
             return;
           }
+          if (chunk?.type && chunk.type !== 'usage') yieldedVisible = true;
+          yield chunk;
         }
       } catch (e) {
         // 防御：adapterStream 本应把 adapter 异常转成 finish，但这里再兜一层。
