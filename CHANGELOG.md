@@ -2,17 +2,19 @@
 
 本项目更新日志按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.3.11] - 2026-12-13
 
 ### Fixed
 
 - **Model catalog failed on dsh 0.3.0-rc.1** — dsh 0.3.0 moved the model catalog from the session namespace to the models namespace: `remote.session.modelCatalog()` was removed and replaced by `remote.models.catalog()` (see the host upgrade guide `docs/upgrade-guide/v0.2.3-alpha.3/models-remote`). The model picker kept calling the removed endpoint, so 「添加模型」 failed with 「模型目录加载失败：modelCatalog failed」. The picker now calls `remote.models.catalog()` and falls back to the old endpoint on hosts that still expose it; the returned `ModelCatalog` shape (`{ok, value:{groups}}`) is unchanged, so nothing downstream moved.
 - **Version range blocked 0.3.x** — `engines.dsh` now declares only the lower bound (`>=0.2.0-rc.2`) instead of an upper bound at `<0.3.0`, and `0.3.0-rc.1` is listed in `dsh.compatibility.dshReleases`. The previous upper bound made the host refuse to load the plugin outright.
+- **Usage badge stuck on "waiting for first request"** — hardened the stream handoff so the upstream substream is always driven to completion before `finish` is handed out. When an outer middleware stopped reading right after `finish`, the adapter's post-finish bookkeeping was cut off and the badge stayed on "waiting for first request".
 
 ### 修复
 
 - **dsh 0.3.0-rc.1 下模型目录加载失败** — dsh 0.3.0 把模型目录从 session 命名空间迁到 models：`remote.session.modelCatalog()` 已被移除，官方升级指南要求改用 `remote.models.catalog()`（见宿主 `docs/upgrade-guide/v0.2.3-alpha.3/models-remote`）。模型选择器仍在调已删除的端点，点「添加模型」即报「模型目录加载失败：modelCatalog failed」。现在改为调 `remote.models.catalog()`，在仍提供旧端点的主机上自动回退；返回结构 `ModelCatalog`（`{ok, value:{groups}}`）与旧版一致，下游渲染层零改动。
 - **版本范围卡住 0.3.x** — `engines.dsh` 改为只声明下界（`>=0.2.0-rc.2`），去掉 `<0.3.0` 上界；并在 `dsh.compatibility.dshReleases` 中登记 `0.3.0-rc.1`。旧上界会让宿主直接拒绝加载本插件。
+- **用量徽标卡在「待首次请求」** — 加固了流的交接：一定先把上游子流驱到结束、再交出 `finish`。之前外层中间件拿到 `finish` 就停止读取时，适配器在 `finish` 之后的记账被截断，徽标就一直停在「待首次请求」。
 
 ## [0.3.10] - 2026-12-04
 
