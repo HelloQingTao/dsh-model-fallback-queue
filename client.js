@@ -553,8 +553,10 @@ window.__ModuleLoader__.load({
         (async () => {
           try {
             // DSH >= 0.3.0-rc.1：remote.models.catalog()；旧版回退到 remote.session.modelCatalog()。
-            const catalogFn = window.__fallbackQueueModels?.catalog || window.__fallbackQueueSession?.modelCatalog;
-            if (typeof catalogFn !== 'function') throw new Error('模型目录接口不可用：缺少 remote.models.catalog（DSH 版本过旧或插件未适配）');
+            // 每次打开都重新解析：宿主可能在插件 apply 之后才挂上 models 命名空间。
+            const models = window.__fallbackQueueResolveModels?.() ?? window.__fallbackQueueModels;
+            const catalogFn = models?.catalog || window.__fallbackQueueSession?.modelCatalog;
+            if (typeof catalogFn !== 'function') throw new Error('模型目录接口不可用：宿主既无 remote.models.catalog 也无 remote.session.modelCatalog');
             const r = await catalogFn();
             if (!alive) return;
             if (!r?.ok) throw new Error(r?.error?.message || 'models.catalog failed');
@@ -3184,16 +3186,21 @@ window.__ModuleLoader__.load({
     };
 
     return {
-      inject: ['slots', 'remote', 'remote.settings', 'remote.session', 'remote.models'],
+      // 注意：remote.models 不能写进 inject——inject 是「必需服务」，缺一个整插件不激活。
+      // 0.2.x 宿主没有 models 命名空间（只有 session/settings/…），写死会让插件在旧宿主上直接消失。
+      inject: ['slots', 'remote', 'remote.settings', 'remote.session'],
       async apply(ctx) {
         // 挂载自己的 Remote namespace，然后在内层 ctx.inject 里拿 remote.dsh-model-fallback-queue face
         const disposeRemote = await ctx.remote.$mount(TYPERT_REMOTE);
         ctx.effect(() => () => { void disposeRemote(); }, 'fallback-queue remote mount');
-        // session face 供 ModelPicker 拉模型目录（同内置模型选择器的数据源）
+        // session face 供 ModelPicker 拉模型目录（旧宿主数据源）
         window.__fallbackQueueSession = ctx.remote.session;
         // DSH 0.3.0-rc.1 起模型目录从 session 命名空间迁到 models：remote.session.modelCatalog()
         // 已被移除，官方升级指南要求改用 remote.models.catalog()（返回结构 ModelCatalog 与旧的一致）。
-        window.__fallbackQueueModels = ctx.remote.models;
+        // 用 ctx.get 软取：没有就留 undefined，ModelPicker 自动回退到 session.modelCatalog。
+        // 存成解析函数而不是快照——宿主可能在我们的 apply 之后才挂上 models 命名空间。
+        window.__fallbackQueueResolveModels = () => { try { return ctx.get?.('remote.models'); } catch { return undefined; } };
+        window.__fallbackQueueModels = window.__fallbackQueueResolveModels();
         await ctx.inject(
           ['slots', 'remote', 'remote.settings', 'remote.dsh-model-fallback-queue'],
           (rctx) => registerSlots(rctx, rctx.remote?.['dsh-model-fallback-queue']),
