@@ -110,7 +110,7 @@
 - 默认即时熔断码：`['QUOTA','ACCOUNT_QUOTA','RATE_LIMIT','AUTH','INVALID_CREDENTIAL','NO_ADAPTER','SERVER','TIMEOUT','TRANSPORT']`，设置页可增删。
 - 熔断器三态 Closed/Open/HalfOpen：failureThreshold=2、successThreshold=2、cooldown=60s、单 permit 探测、2 次成功闭合；纯内存不持久。
 - 切换粒度=请求级覆盖：P1 挂期间稳定留在 P2，上下文缓存按 provider/model 分，P2 缓存持续命中；换路由必然冷启动，靠粘滞模式杜绝抖动。
-- UI slots：settings.section（设置左导航独立页）+ conversation.input.right（芯片）；候选模型 remote.session.modelCatalog()，fallback 斜杠命令 marker+JSON。
+- UI slots：settings.section（设置左导航独立页）+ conversation.input.right（芯片）；候选模型 remote.models.catalog()（旧宿主回退 remote.session.modelCatalog()），fallback 斜杠命令 marker+JSON。
 - 设置：settingsScope namespace（不能带点）+ revision 乐观并发写；运行时字段 `.extra('volatile', true)`。
 - 兼容：非致命码 `await next()` 让路 llm-retry；检测到同类插件则默认关闭+黄条提醒；auto-continue 天然兼容。
 - 参考项目：LunFengChen/dsh-failover-queue（架构主体）、farion1231/cc-switch（neutral 错误三态、错误率熔断维度、全熔断降级放行+徽章）。

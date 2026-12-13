@@ -534,7 +534,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ---------- 模型选择器（数据来自 remote.session.modelCatalog，同内置模型选择器） ----------
+    // ---------- 模型选择器（数据来自 remote.models.catalog，同内置模型选择器；旧宿主回退 session.modelCatalog） ----------
 
     function ModelPicker({ onClose, onConfirm, existing = [], host }) {
       const [groups, setGroups] = React.useState(null);
@@ -552,9 +552,12 @@ window.__ModuleLoader__.load({
         let alive = true;
         (async () => {
           try {
-            const r = await window.__fallbackQueueSession?.modelCatalog?.();
+            // DSH >= 0.3.0-rc.1：remote.models.catalog()；旧版回退到 remote.session.modelCatalog()。
+            const catalogFn = window.__fallbackQueueModels?.catalog || window.__fallbackQueueSession?.modelCatalog;
+            if (typeof catalogFn !== 'function') throw new Error('模型目录接口不可用：缺少 remote.models.catalog（DSH 版本过旧或插件未适配）');
+            const r = await catalogFn();
             if (!alive) return;
-            if (!r?.ok) throw new Error(r?.error?.message || 'modelCatalog failed');
+            if (!r?.ok) throw new Error(r?.error?.message || 'models.catalog failed');
             setGroups(r.value?.groups || []);
           } catch (e) {
             if (alive) setErr(e.message || String(e));
@@ -3181,13 +3184,16 @@ window.__ModuleLoader__.load({
     };
 
     return {
-      inject: ['slots', 'remote', 'remote.settings', 'remote.session'],
+      inject: ['slots', 'remote', 'remote.settings', 'remote.session', 'remote.models'],
       async apply(ctx) {
         // 挂载自己的 Remote namespace，然后在内层 ctx.inject 里拿 remote.dsh-model-fallback-queue face
         const disposeRemote = await ctx.remote.$mount(TYPERT_REMOTE);
         ctx.effect(() => () => { void disposeRemote(); }, 'fallback-queue remote mount');
         // session face 供 ModelPicker 拉模型目录（同内置模型选择器的数据源）
         window.__fallbackQueueSession = ctx.remote.session;
+        // DSH 0.3.0-rc.1 起模型目录从 session 命名空间迁到 models：remote.session.modelCatalog()
+        // 已被移除，官方升级指南要求改用 remote.models.catalog()（返回结构 ModelCatalog 与旧的一致）。
+        window.__fallbackQueueModels = ctx.remote.models;
         await ctx.inject(
           ['slots', 'remote', 'remote.settings', 'remote.dsh-model-fallback-queue'],
           (rctx) => registerSlots(rctx, rctx.remote?.['dsh-model-fallback-queue']),
