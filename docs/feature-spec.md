@@ -88,7 +88,7 @@ export function normalizeQueue(raw) {
 
 ### 3.1 语义
 
-- **厂商 = modelCatalog 的 group**（`window.__fallbackQueueSession.modelCatalog().value.groups[]`，每个 group `{id, name, models:[{id,name}]}`，见 client.js:298-301、client.js:390-410）。所以「厂商」就是 group.id。
+- **厂商 = modelCatalog 的 group**（`window.__fallbackQueueModels.catalog().value.groups[]`，旧宿主回退 `window.__fallbackQueueSession.modelCatalog()`；每个 group `{id, name, models:[{id,name}]}`，见 client.js:298-301、client.js:390-410）。所以「厂商」就是 group.id。
 - **勾选**：在现有 ModelPicker 里把「点一行加入」升级为「每行一个 checkbox」——可一次勾多个模型，勾完统一「确定添加到队列」。现有单点击 + `onPick(g.id, m.id)` 的立即添加逻辑保留为退化路径（兼容），但主交互改为勾选批处理。
 - **排序 A1→A3→B1→B2**：这是一个**用户可见的分组顺序**，不是引擎硬规则。做法：
   - UI 层：新加的模型按「所在 group（厂商）→ 组内顺序」追加进队列，队列就呈现 A1,A2,A3,B1,B2。
